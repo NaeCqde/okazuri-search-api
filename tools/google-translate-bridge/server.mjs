@@ -32,7 +32,7 @@ const PORT = Number(process.env.PORT ?? 8130);
 const TOKEN = process.env.BRIDGE_TOKEN ?? '';
 const CHROME = process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const PROFILE = resolve(process.env.PROFILE ?? fileURLToPath(new URL('./profile', import.meta.url)));
-const MIN_DELAY_MS = Number(process.env.MIN_DELAY_MS ?? 1500);
+const MIN_DELAY_MS = Number(process.env.MIN_DELAY_MS ?? 500);
 const HEADLESS = (process.env.HEADLESS ?? '1') !== '0';
 // more arguments for Chrome, separated by spaces (`--no-sandbox` in a container that runs as root)
 const CHROME_ARGS = (process.env.CHROME_ARGS ?? '').split(/\s+/).filter(Boolean);
