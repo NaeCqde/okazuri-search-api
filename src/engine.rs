@@ -2558,6 +2558,37 @@ pub(crate) mod tests {
         assert!(matches!(engine.title_of(&format!("{origin}/work/13"), Live::Off).await, Err(Some(_))));
     }
 
+    /// The whole way of `パエトーン強襲戦`: the Advanced model answers `The Phaethon Assault` (see `gtranslate`), and the engine saves and gives
+    /// `Phaethon Assault`, the `The` taken off. A bridge and a "Google" on one local server stand for the real ones.
+    #[tokio::test]
+    async fn paeton_kyoushuusen_is_phaethon_assault_without_the_the_of_the_model() {
+        use axum::http::HeaderMap;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let answer = ")]}'\n\n100\n[[\"wrb.fr\",\"MkEWBc\",\"[[null,null,null,null,null,null,[\\\"パエトーン強襲戦\\\",\\\"ja\\\",\\\"en\\\",true,null,1]],[[[null,null,null,null,null,[[\\\"The Phaethon Assault\\\",null,null,null,null,null,\\\"パエトーン強襲戦\\\",1]],null,null,null,[]]],\\\"en\\\",1,\\\"ja\\\"],\\\"ja\\\",null,null,null,null,[[[3],[[6,3]]]]]\",null,null,null,\"generic\"]]\n";
+        let router = Router::new()
+            .route(
+                "/token",
+                get(|headers: HeaderMap| async move {
+                    let host = headers["host"].to_str().unwrap().to_string();
+                    Json(serde_json::json!({ "model": 1, "request": { "url": format!("http://{host}/google"), "headers": { "x-goog-batchexecute-bgr": "T" }, "body": "f.req=B&" } }))
+                }),
+            )
+            .route("/google", post(move || async move { answer }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (engine, _, _) = setup(&SearchConfig { google_bridge_url: url, ..config() }).await;
+
+        let (translation, saved) = engine.translate_google("パエトーン強襲戦", Lang::Japanese, Live::Diff).await.unwrap();
+        assert_eq!((translation.english.as_str(), translation.japanese.as_str(), saved), ("Phaethon Assault", "パエトーン強襲戦", false));
+
+        let (again, saved) = engine.translate_google("パエトーン強襲戦", Lang::Japanese, Live::Off).await.unwrap();
+        assert_eq!((again.english.as_str(), saved), ("Phaethon Assault", true), "the saved one has no `The` either");
+    }
+
     #[test]
     fn the_the_of_a_translated_title_is_taken_off() {
         assert_eq!(without_the("The Phaethon Assault"), "Phaethon Assault");
