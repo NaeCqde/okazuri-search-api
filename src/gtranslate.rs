@@ -58,7 +58,8 @@ pub fn parse_answer(body: &str) -> Option<Answer> {
     None
 }
 
-/// The least time between two requests to Google Translate (the server is open: `live=force` must not make it a relay).
+/// The least time between two requests to the classic Google Translate (no bridge: the server is open, and `live=force` must not make it a relay).
+/// With a bridge the bridge is the one that keeps the pause (`MIN_DELAY_MS`), and nothing is waited for here.
 const MIN_DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
 
 static LAST: tokio::sync::Mutex<Option<tokio::time::Instant>> = tokio::sync::Mutex::const_new(None);
@@ -214,9 +215,9 @@ async fn translate_text(client: &reqwest::Client, bridge: Bridge<'_>, text: &str
 async fn ask(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<Answer, String> {
     let failed = |e: reqwest::Error| format!("Google Translate: {e}");
 
-    wait_turn().await;
-
     let response = if bridge.url.is_empty() {
+        wait_turn().await;
+
         client.post(URL).form(&[("f.req", request(text, from, to))]).send().await.map_err(failed)?
     } else {
         let page = token(client, bridge, text, from, to).await?.request;

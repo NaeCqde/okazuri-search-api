@@ -34,7 +34,7 @@ BRIDGE_TOKEN=secret HOST=100.x.y.z node tools/google-translate-bridge/server.mjs
 | `CHROME` | the one of macOS | the path of Chrome |
 | `CHROME_ARGS` | none | more arguments for Chrome, separated by spaces |
 | `PROFILE` | `./profile` | the profile of Chrome (the model "高度" is remembered in it) |
-| `MIN_DELAY_MS` | `1500` | |
+| `MIN_DELAY_MS` | `500` | |
 | `HEADLESS` | `1` | `0` shows the window |
 
 On the server: `google_bridge_url = "http://100.x.y.z:8130"` and `google_bridge_token = "secret"` under `[search]`.
