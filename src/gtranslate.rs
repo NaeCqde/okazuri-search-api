@@ -145,10 +145,50 @@ fn sent_text(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Borrowed(text)
 }
 
-/// Asks Google Translate. With a bridge, the request is the one that the page made (the browser only made its token, and its own
+/// How many translations that a person waits for (a search, `GET /translate`) are being asked now. The translations of the fill (`translate_background`) wait until it is 0.
+static FOREGROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The most that a background translation waits for the translations of the searches, so that a busy server does not stop the fill for good.
+const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Counts a translation that a person waits for for as long as it lives.
+struct Foreground;
+
+impl Foreground {
+    fn begin() -> Self {
+        FOREGROUND.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Foreground
+    }
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        FOREGROUND.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `translate` for a text that nobody waits for (the fill): the bridge and the turn are one for all, so it lets the translations of the searches go first.
+/// It waits until none of them is being asked (at most `BACKGROUND_WAIT`), and then asks; a search that comes meanwhile waits for this one only.
+pub async fn translate_background(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<String, String> {
+    let started = tokio::time::Instant::now();
+
+    while FOREGROUND.load(std::sync::atomic::Ordering::SeqCst) > 0 && started.elapsed() < BACKGROUND_WAIT {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    translate_text(client, bridge, text, from, to).await
+}
+
+/// Asks Google Translate for a text that a person waits for. With a bridge, the request is the one that the page made (the browser only made its token, and its own
 /// request was held back), sent from here; without one it is the request of this program, which has no token and gets the answer of
 /// the classic model.
 pub async fn translate(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<String, String> {
+    let _counted = Foreground::begin();
+
+    translate_text(client, bridge, text, from, to).await
+}
+
+async fn translate_text(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<String, String> {
     // without a bridge the classic model is the answer that is asked for
     let attempts = if bridge.url.is_empty() { 1 } else { ATTEMPTS };
     let sent = sent_text(text);
@@ -280,6 +320,24 @@ mod tests {
         let translated = translate(&reqwest::Client::new(), Bridge { url: &url, token: "secret" }, "姉弟", Lang::Japanese, Lang::English).await.unwrap();
 
         assert_eq!(translated, "Siblings");
+    }
+
+    #[tokio::test]
+    async fn a_background_translation_waits_for_the_ones_a_person_waits_for() {
+        let guard = Foreground::begin();
+        let started = std::time::Instant::now();
+        let background = tokio::spawn(async {
+            // a bridge that is down: the answer is an error, only the time it was asked at matters
+            let _ = translate_background(&reqwest::Client::new(), Bridge { url: "http://127.0.0.1:1", token: "" }, "姉弟", Lang::Japanese, Lang::English).await;
+            std::time::Instant::now()
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!background.is_finished(), "it waits while a search is being translated");
+        drop(guard);
+
+        let asked_at = background.await.unwrap();
+        assert!(asked_at.duration_since(started) >= std::time::Duration::from_millis(400));
     }
 
     #[tokio::test]
