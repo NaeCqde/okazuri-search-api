@@ -2137,7 +2137,8 @@ fn page_status(rule: GoneRule, status: u16, final_path: &str, body: &str) -> Opt
         }
         GoneRule::RedirectsTo404 if final_path.trim_end_matches('/') == "/404" => Some(true),
         GoneRule::RedirectsTo404 => (status == 200).then_some(false),
-        GoneRule::Sentence(sentence) if status == 200 => Some(body.contains(sentence)),
+        // the page of a work that is not there answers 404 with the sentence (checked 2026-11-29), and 200 with it before
+        GoneRule::Sentence(sentence) if status == 200 || status == 404 || status == 410 => Some(body.contains(sentence) || status != 200),
         GoneRule::Sentence(_) => None,
     }
 }
@@ -3071,6 +3072,8 @@ pub(crate) mod tests {
 
         assert_eq!(page_status(GoneRule::NotFound, 503, "/x", notice), Some(true));
         assert_eq!(page_status(GoneRule::NotFound, 404, "/x", ""), Some(true));
+        assert_eq!(page_status(GoneRule::Sentence("gone"), 404, "/x", "gone"), Some(true));
+        assert_eq!(page_status(GoneRule::Sentence("gone"), 200, "/x", "here"), Some(false));
         assert_eq!(page_status(GoneRule::NotFound, 410, "/x", ""), Some(true));
         assert_eq!(page_status(GoneRule::NotFound, 200, "/x", ""), Some(false));
         assert_eq!(page_status(GoneRule::NotFound, 503, "/x", "Service Unavailable"), None, "a 503 without the notice is a site that is down");
