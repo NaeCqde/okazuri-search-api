@@ -204,7 +204,18 @@ function restartBrowser(reason) {
 
 // What the page may do: its request for the translation is taken (and failed, so that Google does not get it twice), what it does
 // not need to make one (images, fonts, the other RPCs) is failed, and while `letThrough` is set everything goes on (to choose 高度).
-const PATTERNS = [{ urlPattern: '*rpcids=*' }, { urlPattern: '*', resourceType: 'Image' }, { urlPattern: '*', resourceType: 'Font' }, { urlPattern: '*', resourceType: 'Media' }];
+// Also failed: the reports the page sends of its own (`jserror` is sent for every translation request that is failed here, `play.google.com/log`
+// is its statistics, `ogads-pa` the bar of the Google account, `generate_204` a check of the network): none of them is needed for a token.
+const PATTERNS = [
+  { urlPattern: '*rpcids=*' },
+  { urlPattern: '*/jserror?*' },
+  { urlPattern: 'https://play.google.com/log*' },
+  { urlPattern: 'https://ogads-pa.clients6.google.com/*' },
+  { urlPattern: '*/generate_204*' },
+  { urlPattern: '*', resourceType: 'Image' },
+  { urlPattern: '*', resourceType: 'Font' },
+  { urlPattern: '*', resourceType: 'Media' },
+];
 const RELOAD_EVERY = 200;
 const FAST_TIMEOUT_MS = 5_000;
 
