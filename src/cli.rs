@@ -684,6 +684,9 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
     if config.search.enabled && config.search.pin_db {
         tasks.push(tokio::spawn(crate::pin::run(config.search.db_path.clone())));
     }
+    if config.search.enabled && config.search.pin_index {
+        tasks.push(tokio::spawn(crate::pin::run_dir(crate::store::index_dir(&config.search.db_path))));
+    }
     if let Some(d1) = background.d1 {
         let interval = Duration::from_secs(config.magazine.check_interval_minutes.max(1) * 60);
 
