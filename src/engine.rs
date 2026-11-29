@@ -1712,7 +1712,16 @@ impl Engine {
     /// English a translation from Japanese does not start with `The`: it is taken off (Google puts it in front of a title).
     /// A note in parentheses that Google adds to the English of a Japanese text is left out, unless the text has parentheses of its own.
     pub async fn translate_google(self: &Arc<Self>, text: &str, from: Lang, live: Live) -> Result<(Translation, bool)> {
-        let (mut translation, saved) = self.google_translation(text, from, live).await?;
+        self.translate_google_as(text, from, live, false).await
+    }
+
+    /// `translate_google` for the fill: nobody waits for it, so a translation that a person waits for is asked before it (`gtranslate::translate_background`).
+    pub async fn translate_google_background(self: &Arc<Self>, text: &str, from: Lang, live: Live) -> Result<(Translation, bool)> {
+        self.translate_google_as(text, from, live, true).await
+    }
+
+    async fn translate_google_as(self: &Arc<Self>, text: &str, from: Lang, live: Live, background: bool) -> Result<(Translation, bool)> {
+        let (mut translation, saved) = self.google_translation(text, from, live, background).await?;
 
         if from == Lang::Japanese && !text.contains(['(', '（']) {
             translation.english = without_notes(&translation.english);
@@ -1721,7 +1730,7 @@ impl Engine {
         Ok((translation, saved))
     }
 
-    async fn google_translation(self: &Arc<Self>, text: &str, from: Lang, live: Live) -> Result<(Translation, bool)> {
+    async fn google_translation(self: &Arc<Self>, text: &str, from: Lang, live: Live, background: bool) -> Result<(Translation, bool)> {
         let key = crate::hitomi::squash(text);
 
         if key.is_empty() {
@@ -1747,7 +1756,11 @@ impl Engine {
             }
         }
 
-        let translated = crate::gtranslate::translate(&self.client, self.bridge(), text.trim(), from, from.other()).await?;
+        let translated = if background {
+            crate::gtranslate::translate_background(&self.client, self.bridge(), text.trim(), from, from.other()).await?
+        } else {
+            crate::gtranslate::translate(&self.client, self.bridge(), text.trim(), from, from.other()).await?
+        };
         laps.lap("asked Google");
         let translated = if from == Lang::Japanese { without_the(&translated) } else { translated };
 

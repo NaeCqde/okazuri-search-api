@@ -129,7 +129,7 @@ impl TitleTranslator {
                     return Ok(round);
                 }
 
-                match self.engine.translate_google(&text, Lang::Japanese, Live::Diff).await {
+                match self.engine.translate_google_background(&text, Lang::Japanese, Live::Diff).await {
                     Ok((translation, saved)) => {
                         in_a_row = 0;
                         if !saved {
