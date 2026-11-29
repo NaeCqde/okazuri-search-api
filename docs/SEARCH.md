@@ -268,6 +268,14 @@ Hitomi.La の保存済みの行と Google の保存済みの行は別です(`tra
 - Unix だけです。ほかの OS では、警告を出して何もしません。
 - 固定する量は、DB のサイズです(本番で約 4.5 GB)。RAM に余裕があるときにだけ、オンにしてください。ログに `pin_db: N MiB of search.db are locked in memory` と出ます。
 
+### 索引のファイルをメモリに固定する(`[search] pin_index`)
+
+`pin_index = true` にすると、`pin_db` とは別に、全文索引のディレクトリ(`db_path` のファイル名に `.index` を付けたもの。`search.db` なら `search.db.index`)の中のファイルを、1 つずつマップして `mlock` で固定します。`pin_db` と `pin_index` は、それぞれ単独でオンにできます。
+
+- tantivy は、コミットやマージのたびにファイルを足したり消したりします。そこで 1 分おきにディレクトリを見て、新しいファイル、大きくなったファイル、別のものに置き換わったファイル(inode が違うもの)を固定し、なくなったファイルの固定は外します。
+- 権限と、Unix だけという点は `pin_db` と同じです。ログに `pin_index: N files, M MiB of search.db.index are locked in memory` と出ます(固定するファイルが変わったときだけ)。
+- 固定する量は、索引のサイズです(本番で約 1.7 GB)。
+
 ## D1 の写し(`[magazine]`)
 
 D1 は、Cloudflare API で、データベースを SQL ファイルとしてエクスポートできます。`output_format: "polling"` で `POST .../d1/database/{id}/export` を呼び、

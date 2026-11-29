@@ -80,6 +80,9 @@ skip_crawled = true
 # it grows or is replaced by another file (its inode changes). It needs the right to lock that much memory: in Docker, `cap_add: [IPC_LOCK]` and `ulimits: memlock: {soft: -1, hard: -1}`;
 # without it the server only warns and goes on. Unix only.
 pin_db = false
+# The same for the files of the text index directory (<db file name>.index, beside db_path), apart from pin_db: each file is locked, the directory
+# is listed every minute, a new or bigger file is locked and a file that is gone is let go. It needs the same right to lock memory as pin_db. Unix only.
+pin_index = false
 # A copy of the magazine tables (magazines, numbers, authors and works) of the Worker's D1 database. The server asks D1 whether
 # the data changed (the Time Travel bookmark: no rows are read), and when it did, downloads the SQL that D1
 # exports for those tables and loads it into the second SQLite file. The whole database cannot be exported

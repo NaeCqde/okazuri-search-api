@@ -216,6 +216,11 @@ const TAG_KEYS_FOR: Duration = Duration::from_secs(60);
 /// How much a match of a tag adds to the score, by kind (`TagKind`: a tag, an author, a circle, a weak tag), before the weight of the tag.
 pub const KIND_BOOST: [f64; 4] = [1.0, 6.0, 4.0, 0.25];
 
+/// The directory of the text index of the titles: `<the name of the database file>.index`, beside the database file (`[search] db_path`).
+pub fn index_dir(path: &Path) -> std::path::PathBuf {
+    path.with_file_name(format!("{}.index", path.file_name().map_or("search.db".into(), |name| name.to_string_lossy().into_owned())))
+}
+
 impl SearchStore {
     pub async fn open(path: &Path) -> Result<Self> {
         let kept = std::env::var("OKAZURI_TEXT_INDEX").map_or(true, |value| value != "off");
@@ -246,7 +251,7 @@ impl SearchStore {
             .max_lifetime(None)
             .connect_lazy_with(options.clone().create_if_missing(false).read_only(true));
 
-        let dir = path.with_file_name(format!("{}.index", path.file_name().map_or("search.db".into(), |name| name.to_string_lossy().into_owned())));
+        let dir = index_dir(path);
 
         // a process that does not keep the text index (`OKAZURI_TEXT_INDEX=off`: a crawl, an import) does not open the directory of it either (the server
         // that answers searches on the same database holds the lock of its writer)

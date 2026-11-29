@@ -66,6 +66,110 @@ impl Pinned {
     }
 }
 
+/// What is locked now in a directory: one lock for every regular file that is there, by its path.
+#[cfg(unix)]
+#[derive(Default)]
+struct DirPinned {
+    files: std::collections::HashMap<PathBuf, Pinned>,
+}
+
+/// What one look at a directory found.
+#[cfg(unix)]
+#[derive(Debug, Default, PartialEq)]
+struct DirLook {
+    /// A file was locked, locked again or let go since the last look.
+    changed: bool,
+    /// The files that are locked now, and their size in MiB.
+    files: usize,
+    mib: u64,
+    /// The first reason something could not be locked (the rest of the directory goes on).
+    error: Option<String>,
+}
+
+#[cfg(unix)]
+impl DirPinned {
+    /// Locks every regular file of the directory that is new or whose size or inode changed, and lets go of the files that are gone.
+    fn refresh(&mut self, dir: &Path) -> DirLook {
+        let mut look = DirLook::default();
+        let mut seen = std::collections::HashSet::new();
+
+        match std::fs::read_dir(dir) {
+            Err(e) => look.error = Some(e.to_string()),
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    seen.insert(path.clone());
+                    match self.files.entry(path.clone()).or_default().refresh(&path) {
+                        Ok(Some(_)) => look.changed = true,
+                        Ok(None) => {}
+                        Err(e) => {
+                            look.error.get_or_insert(e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // a listing that failed says nothing about the files: nothing is let go then
+        if look.error.is_none() || !seen.is_empty() {
+            let before = self.files.len();
+            self.files.retain(|path, _| seen.contains(path));
+            look.changed |= self.files.len() != before;
+        }
+        // a file that could not be locked has nothing locked yet (its size is 0 here): it is tried again at the next look
+        look.files = self.files.values().filter(|pinned| pinned.len > 0).count();
+        look.mib = self.files.values().map(|pinned| pinned.len).sum::<u64>() / (1024 * 1024);
+        look
+    }
+}
+
+/// Locks the files of the directory of the text index in memory for as long as the server runs.
+#[cfg(unix)]
+pub async fn run_dir(dir: PathBuf) {
+    let mut pinned = DirPinned::default();
+    let mut warned: Option<String> = None;
+
+    loop {
+        let looked_at = dir.clone();
+        let moved = tokio::task::spawn_blocking(move || {
+            let look = pinned.refresh(&looked_at);
+            (pinned, look)
+        })
+        .await;
+
+        let Ok((back, look)) = moved else {
+            log::warn!("pin_index: the task that locks the files stopped");
+            return;
+        };
+        pinned = back;
+
+        if look.changed {
+            log::info!("pin_index: {} files, {} MiB of {} are locked in memory", look.files, look.mib, dir.display());
+        }
+        match look.error {
+            None => warned = None,
+            Some(message) if warned.as_deref() != Some(message.as_str()) => {
+                log::warn!(
+                    "pin_index: cannot lock {} in memory ({message}); the right to lock memory is needed (Docker: cap_add IPC_LOCK and ulimits memlock -1)",
+                    dir.display()
+                );
+                warned = Some(message);
+            }
+            Some(_) => {}
+        }
+
+        tokio::time::sleep(CHECK_EVERY).await;
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn run_dir(dir: PathBuf) {
+    log::warn!("pin_index: {} cannot be locked in memory on this system, only Unix can", dir.display());
+}
+
 /// Locks the file in memory for as long as the server runs.
 #[cfg(unix)]
 pub async fn run(path: PathBuf) {
@@ -156,6 +260,41 @@ mod tests {
         }
 
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_locks_its_files_and_lets_the_gone_ones_go() {
+        let dir = std::env::temp_dir().join(format!("okazuri-pin-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), vec![1u8; 1024 * 1024]).unwrap();
+        std::fs::write(dir.join("b"), vec![2u8; 1024 * 1024]).unwrap();
+
+        let mut pinned = DirPinned::default();
+        let look = pinned.refresh(&dir);
+        if let Some(e) = &look.error {
+            // a machine that does not let this user lock memory: the server only warns
+            eprintln!("mlock is not allowed here, nothing to check: {e}");
+        } else {
+            assert!(look.changed);
+            assert_eq!((look.files, look.mib), (2, 2));
+
+            std::fs::remove_file(dir.join("a")).unwrap();
+            std::fs::write(dir.join("c"), vec![3u8; 1024 * 1024]).unwrap();
+            let after = pinned.refresh(&dir);
+            assert!(after.changed, "one file is gone and one is new");
+            assert_eq!((after.files, after.mib), (2, 2));
+            assert!(!pinned.files.contains_key(&dir.join("a")) && pinned.files.contains_key(&dir.join("c")));
+
+            assert!(!pinned.refresh(&dir).changed, "the same files are not locked again");
+        }
+
+        // a directory that cannot be listed is an error and lets nothing go
+        let missing = pinned.refresh(&dir.join("nothing-here"));
+        assert!(missing.error.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

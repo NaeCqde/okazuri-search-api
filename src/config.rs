@@ -134,6 +134,11 @@ pub struct SearchConfig {
     /// its pages out of the page cache, and a search never waits for the disk. Needs the right to lock that much memory (in Docker:
     /// `cap_add: IPC_LOCK` and `ulimits: memlock: -1`); without it the server only warns and goes on. The file is locked again when it grows.
     pub pin_db: bool,
+    /// Keep the pages of every file of the text index directory (`<db file name>.index`, beside `db_path`) in memory: each file is mapped and locked
+    /// (`mlock`), like `pin_db` does for the database file, and the two are switched apart. The directory is listed every minute: a file that is new,
+    /// bigger or another file is locked, and a file that is gone has its lock let go (tantivy adds and deletes files when it commits or merges). It needs
+    /// the same right to lock memory as `pin_db`.
+    pub pin_index: bool,
     /// `[cloudflare]`, which the engine reads with the settings of the search (`open_engine` copies it here).
     #[serde(skip)]
     pub cloudflare: CloudflareConfig,
@@ -168,6 +173,7 @@ impl Default for SearchConfig {
             disabled_sites: Vec::new(),
             skip_crawled: false,
             pin_db: false,
+            pin_index: false,
             cloudflare: CloudflareConfig::default(),
             google_bridge_url: String::new(),
             google_bridge_token: String::new(),
