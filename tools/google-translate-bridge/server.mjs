@@ -389,7 +389,8 @@ function reply(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-const languages = new Set(['ja', 'en']);
+// a code of Google Translate (ja, en, zh-CN, mni-Mtei, ...) or auto; okazuri-search-api checks it against its list
+const isLanguage = (code) => /^(auto|[a-z]{2,3}(-[A-Za-z]{2,4})?)$/.test(code);
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -403,7 +404,7 @@ const server = http.createServer(async (req, res) => {
   const to = url.searchParams.get('to') ?? '';
 
   if (!text || [...text].length > MAX_TEXT_CHARS) return reply(res, 422, { error: `text has to be 1 to ${MAX_TEXT_CHARS} characters` });
-  if (!languages.has(from) || !languages.has(to) || from === to) return reply(res, 422, { error: 'from and to are ja and en' });
+  if (!isLanguage(from) || !isLanguage(to) || from === to) return reply(res, 422, { error: 'from and to are codes of Google Translate' });
 
   try {
     reply(res, 200, await enqueue(() => token(text, from, to)));
