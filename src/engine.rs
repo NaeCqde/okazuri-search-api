@@ -201,6 +201,15 @@ impl Lang {
         }
     }
 
+    /// `ja` or `en` (any case; `ja-JP`, `en-US` and the like too).
+    pub fn parse(code: &str) -> Option<Lang> {
+        match code.split(['-', '_']).next()?.to_ascii_lowercase().as_str() {
+            "ja" => Some(Lang::Japanese),
+            "en" => Some(Lang::English),
+            _ => None,
+        }
+    }
+
     pub fn other(self) -> Lang {
         match self {
             Lang::Japanese => Lang::English,
@@ -1712,16 +1721,30 @@ impl Engine {
     /// English a translation from Japanese does not start with `The`: it is taken off (Google puts it in front of a title).
     /// A note in parentheses that Google adds to the English of a Japanese text is left out, unless the text has parentheses of its own.
     pub async fn translate_google(self: &Arc<Self>, text: &str, from: Lang, live: Live) -> Result<(Translation, bool)> {
-        self.translate_google_as(text, from, live, false).await
+        self.translate_google_as(text, from, live, crate::gtranslate::Priority::Search, true).await
+    }
+
+    /// `translate_google` for a request of a person (`/google/translate`, `/auto/translate`): it goes after the translations of a search and before the fill's.
+    pub async fn translate_google_request(self: &Arc<Self>, text: &str, from: Lang, live: Live, save: bool) -> Result<(Translation, bool)> {
+        self.translate_google_as(text, from, live, crate::gtranslate::Priority::Request, save).await
+    }
+
+    /// Any two languages of Google Translate (`from` may be `auto`), for a request of a person to `/google/translate`: nothing is saved or read
+    /// (the saved translations are Japanese and English only). Returns the translation and the language of the text (the one that Google found, for `auto`).
+    pub async fn translate_google_free(self: &Arc<Self>, text: &str, from: &str, to: &str) -> Result<(String, String)> {
+        let answer = crate::gtranslate::translate_as(&self.client, self.bridge(), text.trim(), from, to, crate::gtranslate::Priority::Request).await?;
+        let source = if from == "auto" { answer.source.unwrap_or_else(|| "auto".into()) } else { from.to_string() };
+
+        Ok((answer.text, source))
     }
 
     /// `translate_google` for the fill: nobody waits for it, so a translation that a person waits for is asked before it (`gtranslate::translate_background`).
     pub async fn translate_google_background(self: &Arc<Self>, text: &str, from: Lang, live: Live) -> Result<(Translation, bool)> {
-        self.translate_google_as(text, from, live, true).await
+        self.translate_google_as(text, from, live, crate::gtranslate::Priority::Background, true).await
     }
 
-    async fn translate_google_as(self: &Arc<Self>, text: &str, from: Lang, live: Live, background: bool) -> Result<(Translation, bool)> {
-        let (mut translation, saved) = self.google_translation(text, from, live, background).await?;
+    async fn translate_google_as(self: &Arc<Self>, text: &str, from: Lang, live: Live, priority: crate::gtranslate::Priority, save: bool) -> Result<(Translation, bool)> {
+        let (mut translation, saved) = self.google_translation(text, from, live, priority, save).await?;
 
         if from == Lang::Japanese && !text.contains(['(', '（']) {
             translation.english = without_notes(&translation.english);
@@ -1730,7 +1753,7 @@ impl Engine {
         Ok((translation, saved))
     }
 
-    async fn google_translation(self: &Arc<Self>, text: &str, from: Lang, live: Live, background: bool) -> Result<(Translation, bool)> {
+    async fn google_translation(self: &Arc<Self>, text: &str, from: Lang, live: Live, priority: crate::gtranslate::Priority, save: bool) -> Result<(Translation, bool)> {
         let key = crate::hitomi::squash(text);
 
         if key.is_empty() {
@@ -1756,18 +1779,17 @@ impl Engine {
             }
         }
 
-        let translated = if background {
-            crate::gtranslate::translate_background(&self.client, self.bridge(), text.trim(), from, from.other()).await?
-        } else {
-            crate::gtranslate::translate(&self.client, self.bridge(), text.trim(), from, from.other()).await?
-        };
+        let translated = crate::gtranslate::translate_as(&self.client, self.bridge(), text.trim(), from.code(), from.other().code(), priority).await?.text;
         laps.lap("asked Google");
         let translated = if from == Lang::Japanese { without_the(&translated) } else { translated };
 
         let (english, japanese) = if from == Lang::English { (text.trim().to_string(), translated) } else { (translated, text.trim().to_string()) };
         let translation = Translation { id: 0, url: String::new(), english, japanese, exact: false, source: "google".into() };
 
-        self.store.save_translations(&key, "google", text.trim(), from.code(), unix_now(), &[translation.row(0)]).await?;
+        // `save` is false for a request that asked for nothing to be kept (`save=off`)
+        if save {
+            self.store.save_translations(&key, "google", text.trim(), from.code(), unix_now(), &[translation.row(0)]).await?;
+        }
         laps.lap("save");
         text_log!(info, "timing of the Google translation of {text:?}: {laps}"; "timing of a Google translation: {laps}");
 
@@ -1777,6 +1799,10 @@ impl Engine {
     /// The translation from Hitomi.La, and from Google Translate when Hitomi.La fails or has nothing (`translator=auto`).
     /// The first translation and whether it is the saved one; an error when neither has one.
     pub async fn translate_auto(self: &Arc<Self>, text: &str, from: Lang, live: Live) -> Result<(Translation, bool)> {
+        self.translate_auto_as(text, from, live, crate::gtranslate::Priority::Request).await
+    }
+
+    async fn translate_auto_as(self: &Arc<Self>, text: &str, from: Lang, live: Live, priority: crate::gtranslate::Priority) -> Result<(Translation, bool)> {
         match if Self::is_one_word(text, from) { Ok((Vec::new(), true)) } else { self.translate_hitomi(text, from, live).await } {
             Ok((found, saved)) => {
                 if let Some(first) = found.into_iter().next() {
@@ -1786,7 +1812,7 @@ impl Engine {
             Err(e) => text_log!(warn, "no translation of {text:?} from Hitomi.La: {e}"; "no translation from Hitomi.La: {e}"),
         }
 
-        self.translate_google(text, from, live).await
+        self.translate_google_as(text, from, live, priority, true).await
     }
 
     /// The English title of a Japanese text by the translator of a search (`Translator`): None when the translator has none.

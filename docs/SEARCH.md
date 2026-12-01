@@ -182,7 +182,13 @@ Hitomi.La は、**一覧が全件保存されているとき**だけ(`import --m
 
 ### `GET /google/translate?q=<文>`: Google 翻訳による同じ翻訳
 
-`q` の規則(日本語か英語で、向きはそれに従う)も、使うテーブルも同じです。翻訳は、出どころ `google` で保存されます(永久に残します)。`live=diff`(既定)は保存済みの
+`q` の規則(日本語か英語で、向きはそれに従う)も、使うテーブルも同じです。`from` と `to` で向きを指定できます。`/hitomila/translate` と `/auto/translate` は `ja` と `en` だけ(`from` は `ja` / `en` / `auto`、`to` は `from` の反対。
+違う値は 422)。**`/google/translate` は Google 翻訳の言語すべて**(`ja`、`en`、`zh-CN`、`ko` など。大文字小文字は問わず、`en-US` は `en`、`he` は `iw`)が使えます。
+指定がなければ、`from` は `auto`(Google が言語を見つけます。応答の `from` にはその言語が入ります)、`to` は `en`(`q` が英語なら `ja`)です。`to` が `from` と同じなら 422 です。
+日本語から英語、英語から日本語の組み合わせだけが、保存済みの翻訳(上の規則)を使います。ほかの組み合わせは、毎回 Google に尋ね、何も保存しません(`"saved": false`、`live` は無関係)。
+Google 翻訳を尋ねる順番は、検索の中の呼び出し、`/google/translate` と `/auto/translate` のリクエスト、先読みのバッチ処理(`[translation]` の事前翻訳)の順です。
+前のものが尋ねられている間、後ろのものは待ちます(最大 60 秒)。
+`save=off`(既定は `on`)を付けると、日本語と英語の組み合わせでも、Google 翻訳が作った翻訳を保存しません(`"saved": false`。保存済みの翻訳があれば、それは答えに使います。`/google/translate` だけです)。
 翻訳で答え、`live=force` は Google に改めて尋ねます。Google 翻訳には **`live=off` はありません**(422 です)。保存済みの翻訳がなければ、いつも尋ねるからです
 (検索では、Google の部分に限り `off` は `diff` として扱います。`/auto/translate` も `off` を断ります)。反対向きに保存された翻訳も、そのタイトルが文全体なら
 答えに使います(`十` → `Ten` を保存済みなら、`Ten` → `十` も答えられます)。日本語から英語への翻訳は `The` で始めません(`The Phaethon Assault` →
