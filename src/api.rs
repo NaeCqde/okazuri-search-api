@@ -200,7 +200,22 @@ async fn run_search(engine: &Arc<Engine>, params: SearchQuery, exclude: &[usize]
 #[derive(Debug, Deserialize)]
 struct TranslateQuery {
     q: Option<String>,
+    /// `ja`, `en` or `auto` (the default: the language of `q`).
+    from: Option<String>,
+    /// `ja` or `en` (the default: the other language than `from`).
+    to: Option<String>,
+    /// `on` (the default) or `off`: with `off` a translation that Google Translate makes is not saved (`/google/translate` only).
+    save: Option<String>,
     live: Option<String>,
+}
+
+/// `save` of a translation request: whether what Google Translate makes is saved (`on`, the default) or not (`off`).
+fn save_input(value: Option<&str>) -> std::result::Result<bool, Response> {
+    match value.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "" | "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(invalid("save is on or off")),
+    }
 }
 
 /// The text of a translation request: not empty, not too long, in Japanese or English (the direction); and `live`.
@@ -215,9 +230,24 @@ fn translate_input(engine: &Engine, params: TranslateQuery) -> std::result::Resu
         return Err(invalid(&format!("q is too long (at most {} characters)", engine.max_query_chars())));
     }
 
-    let Some(from) = Lang::of(&text) else {
-        return Err(invalid("q must be Japanese or English (only Japanese to English and English to Japanese are translated)"));
+    let from = match params.from.as_deref().map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("auto")) {
+        Some(code) => match Lang::parse(code) {
+            Some(from) => from,
+            None => return Err(invalid("from is ja, en or auto (only Japanese to English and English to Japanese are translated)")),
+        },
+        None => match Lang::of(&text) {
+            Some(from) => from,
+            None => return Err(invalid("q must be Japanese or English (only Japanese to English and English to Japanese are translated)")),
+        },
     };
+
+    if let Some(code) = params.to.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        match Lang::parse(code) {
+            Some(to) if to == from.other() => {}
+            Some(_) => return Err(invalid("to must be the other language than from (ja to en, or en to ja)")),
+            None => return Err(invalid("to is ja or en (only Japanese to English and English to Japanese are translated)")),
+        }
+    }
 
     // like the search: the saved answer (diff, the default), only the saved one (off), the source always (on)
     let Some(live) = Live::parse(params.live.as_deref().unwrap_or("")) else {
@@ -266,7 +296,11 @@ async fn hitomila_translate(State(state): State<Arc<AppState>>, Query(params): Q
 /// The same from Google Translate (the model of its page that is Gemini). The translation is saved: `live=force` asks again.
 async fn google_translate(State(state): State<Arc<AppState>>, Query(params): Query<TranslateQuery>) -> Response {
     let Some(engine) = &state.search else { return StatusCode::NOT_FOUND.into_response() };
-    let (text, from, live) = match translate_input(engine, params) {
+    let save = match save_input(params.save.as_deref()) {
+        Ok(save) => save,
+        Err(response) => return response,
+    };
+    let (text, from, to, live) = match google_input(engine, params) {
         Ok(input) => input,
         Err(response) => return response,
     };
@@ -275,20 +309,75 @@ async fn google_translate(State(state): State<Arc<AppState>>, Query(params): Que
         return invalid("live=off is not available for Google Translate (it is asked when nothing is saved): diff or force");
     }
 
-    match engine.translate_google(&text, from, live).await {
-        Ok((found, saved)) => {
-            let to = from.other();
+    // Japanese to English and English to Japanese: the saved translations (and `save`). Any other pair is asked of Google every time, and nothing is saved.
+    let saved_pair = match (Lang::parse(&from).filter(|_| from != "auto").or_else(|| (from == "auto").then(|| Lang::of(&text)).flatten()), Lang::parse(&to)) {
+        (Some(f), Some(t)) if t == f.other() => Some(f),
+        _ => None,
+    };
 
-            json(
-                StatusCode::OK,
-                &serde_json::json!({ "input": text.trim(), "from": from.code(), "to": to.code(), "translation": found.text(to), "saved": saved }),
-            )
-        }
-        Err(e) => {
-            text_log!(warn, "cannot translate {:?} with Google Translate: {}", text, e; "cannot translate with Google Translate: {}", e);
-            json(StatusCode::BAD_GATEWAY, &serde_json::json!({ "detail": "Google Translate did not answer" }))
-        }
+    if let Some(lang) = saved_pair {
+        return match engine.translate_google_request(&text, lang, live, save).await {
+            Ok((found, saved)) => {
+                let to = lang.other();
+
+                json(
+                    StatusCode::OK,
+                    &serde_json::json!({ "input": text.trim(), "from": lang.code(), "to": to.code(), "translation": found.text(to), "saved": saved }),
+                )
+            }
+            Err(e) => google_failed(&text, &e.to_string()),
+        };
     }
+
+    match engine.translate_google_free(&text, &from, &to).await {
+        Ok((translation, found)) => json(StatusCode::OK, &serde_json::json!({ "input": text.trim(), "from": found, "to": to, "translation": translation, "saved": false })),
+        Err(e) => google_failed(&text, &e.to_string()),
+    }
+}
+
+fn google_failed(text: &str, e: &str) -> Response {
+    text_log!(warn, "cannot translate {:?} with Google Translate: {}", text, e; "cannot translate with Google Translate: {}", e);
+    json(StatusCode::BAD_GATEWAY, &serde_json::json!({ "detail": "Google Translate did not answer" }))
+}
+
+/// The input of `/google/translate`: `q`, `from` (any language of Google Translate, or `auto`, the default), `to` (any language; the default is `en`,
+/// and `ja` for a text in English), and `live`.
+fn google_input(engine: &Engine, params: TranslateQuery) -> std::result::Result<(String, String, String, Live), Response> {
+    let text = params.q.unwrap_or_default();
+    let length = text.trim().chars().count();
+
+    if length == 0 {
+        return Err(invalid("q is required (at least 1 character)"));
+    }
+    if length > engine.max_query_chars() {
+        return Err(invalid(&format!("q is too long (at most {} characters)", engine.max_query_chars())));
+    }
+
+    let from = match params.from.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(code) => crate::gtranslate::language(code).ok_or_else(|| invalid("from is a language of Google Translate (ja, en, zh-CN, ... or auto)"))?,
+        None => "auto",
+    };
+    let to = match params.to.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(code) => match crate::gtranslate::language(code) {
+            Some("auto") | None => return Err(invalid("to is a language of Google Translate (ja, en, zh-CN, ...)")),
+            Some(to) => to,
+        },
+        None => {
+            let source = if from == "auto" { Lang::of(&text) } else { Lang::parse(from) };
+
+            if source == Some(Lang::English) { "ja" } else { "en" }
+        }
+    };
+
+    if from == to {
+        return Err(invalid("to must be another language than from"));
+    }
+
+    let Some(live) = Live::parse(params.live.as_deref().unwrap_or("")) else {
+        return Err(invalid("live is off, diff or force"));
+    };
+
+    Ok((text, from.to_string(), to.to_string(), live))
 }
 
 /// Hitomi.La first, Google Translate when Hitomi.La fails or has nothing. `source` says which one answered.
@@ -763,10 +852,18 @@ INSERT INTO works VALUES('BJ9','作品名',2000,4,'BJ2','A1');";
         assert_eq!(get_from(state.clone(), &format!("/hitomila/translate?q={}&live=off", encode("姉弟"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
         // Google Translate: the same input rules, and `off` with nothing saved is no translation
         assert_eq!(get_from(state.clone(), "/google/translate").await.0, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(get_from(state.clone(), &format!("/google/translate?q={}", encode("형제"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(get_from(state.clone(), &format!("/google/translate?q={}&live=off", encode("姉弟"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(get_from(state.clone(), "/auto/translate").await.0, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(get_from(state.clone(), &format!("/auto/translate?q={}&live=off", encode("姉弟"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        // from and to: the languages of Google Translate for /google/translate, ja and en for the other routes
+        assert_eq!(get_from(state.clone(), &format!("/google/translate?q={}&from=xx", encode("姉弟"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(get_from(state.clone(), &format!("/google/translate?q={}&to=xx", encode("姉弟"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(get_from(state.clone(), &format!("/google/translate?q={}&to=auto", encode("姉弟"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(get_from(state.clone(), &format!("/google/translate?q={}&from=ja&to=ja", encode("姉弟"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(get_from(state.clone(), &format!("/hitomila/translate?q={}&from=ko", encode("姉弟"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(get_from(state.clone(), &format!("/auto/translate?q={}&to=ja", encode("姉弟"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        // any language is a text to translate for Google (live=off is still refused, which shows that the input was accepted)
+        assert_eq!(get_from(state.clone(), "/google/translate?q=%ED%98%95%EC%A0%9C&to=fr&live=off").await.0, StatusCode::UNPROCESSABLE_ENTITY);
         // the sites that are left out of a search
         assert_eq!(get_from(state.clone(), "/okazuri/search?live=diff&q=a&exclude=Nowhere").await.0, StatusCode::UNPROCESSABLE_ENTITY);
         // Hitomi.La is not one of the sites of the tests: no route

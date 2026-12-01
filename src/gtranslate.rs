@@ -12,9 +12,38 @@ const URL: &str = "https://translate.google.com/_/TranslateWebserverUi/data/batc
 /// The model of the page that is "Advanced" (Gemini).
 const MODEL_ADVANCED: u8 = 1;
 
+/// The languages of Google Translate (its codes), `auto` first: what `from` and `to` of `/google/translate` can be.
+pub const LANGUAGES: &[&str] = &[
+    "auto", "af", "sq", "am", "ar", "hy", "as", "ay", "az", "bm", "eu", "be", "bn", "bho", "bs", "bg", "ca", "ceb", "ny", "zh-CN", "zh-TW", "co", "hr", "cs", "da",
+    "dv", "doi", "nl", "en", "eo", "et", "ee", "tl", "fi", "fr", "fy", "gl", "ka", "de", "el", "gn", "gu", "ht", "ha", "haw", "iw", "hi", "hmn", "hu", "is", "ig",
+    "ilo", "id", "ga", "it", "ja", "jw", "kn", "kk", "km", "rw", "gom", "ko", "kri", "ku", "ckb", "ky", "lo", "la", "lv", "ln", "lt", "lg", "lb", "mk", "mai", "mg",
+    "ms", "ml", "mt", "mi", "mr", "mni-Mtei", "lus", "mn", "my", "ne", "no", "or", "om", "ps", "fa", "pl", "pt", "pa", "qu", "ro", "ru", "sm", "sa", "gd", "nso",
+    "sr", "st", "sn", "sd", "si", "sk", "sl", "so", "es", "su", "sw", "sv", "tg", "ta", "tt", "te", "th", "ti", "ts", "tr", "tk", "ak", "uk", "ur", "ug", "uz", "vi",
+    "cy", "xh", "yi", "yo", "zu",
+];
+
+/// The code of Google Translate for what a person wrote: any case, `en-US` for `en`, and the newer codes of Hebrew, Javanese and Filipino
+/// (`he`, `jv`, `fil`) for the old ones that the page uses. None when Google Translate does not have the language.
+pub fn language(code: &str) -> Option<&'static str> {
+    let code = code.trim();
+    let find = |code: &str| LANGUAGES.iter().copied().find(|known| known.eq_ignore_ascii_case(code));
+
+    let lower = code.to_ascii_lowercase();
+    let code = match lower.as_str() {
+        "he" => "iw",
+        "jv" => "jw",
+        "fil" => "tl",
+        "zh" | "zh-hans" | "zh-cn" => "zh-CN",
+        "zh-hant" | "zh-tw" => "zh-TW",
+        _ => code,
+    };
+
+    find(code).or_else(|| find(code.split(['-', '_']).next().unwrap_or("")))
+}
+
 /// The value of the form field `f.req`.
-pub fn request(text: &str, from: Lang, to: Lang) -> String {
-    let inner = serde_json::json!([[text, from.code(), to.code(), 1, null, MODEL_ADVANCED], []]).to_string();
+pub fn request(text: &str, from: &str, to: &str) -> String {
+    let inner = serde_json::json!([[text, from, to, 1, null, MODEL_ADVANCED], []]).to_string();
 
     serde_json::json!([[["MkEWBc", inner, null, "generic"]]]).to_string()
 }
@@ -32,6 +61,8 @@ const ATTEMPTS: usize = 3;
 pub struct Answer {
     pub text: String,
     pub classic: bool,
+    /// The language that Google found in the text (`inner[2]`), when it says one.
+    pub source: Option<String>,
 }
 
 /// The translation in the answer: the text of every sentence, joined. None when the answer has none.
@@ -51,7 +82,9 @@ pub fn parse_answer(body: &str) -> Option<Answer> {
             let text = text.trim().to_string();
             let classic = inner.get(7).and_then(|v| v.get(0)?.get(0)?.get(0)?.as_i64()) == Some(MODEL_MARK_CLASSIC);
 
-            return (!text.is_empty()).then_some(Answer { text, classic });
+            let source = inner.get(2).and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_string);
+
+            return (!text.is_empty()).then_some(Answer { text, classic, source });
         }
     }
 
@@ -103,10 +136,10 @@ const TOKEN_HEADERS: [&str; 5] = ["x-goog-batchexecute-bgr", "content-type", "x-
 const BRIDGE_TIMEOUT_SECS: u64 = 20;
 
 /// The request of the page for this text, with its token, from the bridge.
-async fn token(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<Token, String> {
+async fn token(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: &str, to: &str) -> Result<Token, String> {
     let mut request = client
         .get(format!("{}/token", bridge.url.trim_end_matches('/')))
-        .query(&[("from", from.code()), ("to", to.code()), ("text", text)])
+        .query(&[("from", from), ("to", to), ("text", text)])
         .timeout(std::time::Duration::from_secs(BRIDGE_TIMEOUT_SECS));
     if !bridge.token.is_empty() {
         request = request.bearer_auth(bridge.token);
@@ -146,50 +179,79 @@ fn sent_text(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Borrowed(text)
 }
 
-/// How many translations that a person waits for (a search, `GET /translate`) are being asked now. The translations of the fill (`translate_background`) wait until it is 0.
-static FOREGROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many translations of a search (the English or Japanese title that a search asks for inside) are being asked now. They go first.
+static SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The most that a background translation waits for the translations of the searches, so that a busy server does not stop the fill for good.
+/// How many translations that a person asks for with `GET /google/translate` or `/auto/translate` are being asked (or are waiting for the searches) now.
+/// They go after the translations of the searches and before the ones of the fill.
+static REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The most that a translation waits for the ones that go before it, so that a busy server does not stop it for good.
 const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Counts a translation that a person waits for for as long as it lives.
-struct Foreground;
+/// Counts a translation in one of the two counters for as long as it lives.
+struct Counted(&'static std::sync::atomic::AtomicUsize);
 
-impl Foreground {
-    fn begin() -> Self {
-        FOREGROUND.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Foreground
+impl Counted {
+    fn begin(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Counted(counter)
     }
 }
 
-impl Drop for Foreground {
+impl Drop for Counted {
     fn drop(&mut self) {
-        FOREGROUND.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-/// `translate` for a text that nobody waits for (the fill): the bridge and the turn are one for all, so it lets the translations of the searches go first.
-/// It waits until none of them is being asked (at most `BACKGROUND_WAIT`), and then asks; a search that comes meanwhile waits for this one only.
-pub async fn translate_background(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<String, String> {
+fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
+    counter.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Who asks: the order in which the translations are asked, because the bridge and the turn are one for all.
+/// A search goes first, then a request of a person (`GET /google/translate`), and the fill (nobody waits for it) goes last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    Search,
+    Request,
+    Background,
+}
+
+/// Asks Google Translate for a text that a person waits for inside a search. With a bridge, the request is the one that the page made (the browser only made its token, and its own
+/// request was held back), sent from here; without one it is the request of this program, which has no token and gets the answer of
+/// the classic model.
+#[cfg(test)]
+pub async fn translate(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<String, String> {
+    translate_as(client, bridge, text, from.code(), to.code(), Priority::Search).await.map(|answer| answer.text)
+}
+
+/// Any two languages of Google Translate (`from` may be `auto`): the answer says the language that Google found in the text when it says one.
+pub async fn translate_as(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: &str, to: &str, priority: Priority) -> Result<Answer, String> {
+    // counted from the start, also while it waits: whoever goes after it waits for it
+    let _counted = match priority {
+        Priority::Search => Some(Counted::begin(&SEARCHES)),
+        Priority::Request => Some(Counted::begin(&REQUESTS)),
+        Priority::Background => None,
+    };
     let started = tokio::time::Instant::now();
 
-    while FOREGROUND.load(std::sync::atomic::Ordering::SeqCst) > 0 && started.elapsed() < BACKGROUND_WAIT {
+    while started.elapsed() < BACKGROUND_WAIT {
+        let before = match priority {
+            Priority::Search => 0,
+            Priority::Request => count(&SEARCHES),
+            Priority::Background => count(&SEARCHES) + count(&REQUESTS),
+        };
+        if before == 0 {
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
     translate_text(client, bridge, text, from, to).await
 }
 
-/// Asks Google Translate for a text that a person waits for. With a bridge, the request is the one that the page made (the browser only made its token, and its own
-/// request was held back), sent from here; without one it is the request of this program, which has no token and gets the answer of
-/// the classic model.
-pub async fn translate(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<String, String> {
-    let _counted = Foreground::begin();
-
-    translate_text(client, bridge, text, from, to).await
-}
-
-async fn translate_text(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<String, String> {
+async fn translate_text(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: &str, to: &str) -> Result<Answer, String> {
     // without a bridge the classic model is the answer that is asked for
     let attempts = if bridge.url.is_empty() { 1 } else { ATTEMPTS };
     let sent = sent_text(text);
@@ -208,11 +270,11 @@ async fn translate_text(client: &reqwest::Client, bridge: Bridge<'_>, text: &str
         text_log!(warn, "Google Translate: the classic model answered {text:?} {attempts} times: its answer is taken"; "Google Translate: the classic model answered {attempts} times: its answer is taken");
     }
 
-    Ok(answer.text)
+    Ok(answer)
 }
 
 /// One request to Google Translate, with a new token from the bridge.
-async fn ask(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: Lang, to: Lang) -> Result<Answer, String> {
+async fn ask(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: &str, to: &str) -> Result<Answer, String> {
     let failed = |e: reqwest::Error| format!("Google Translate: {e}");
 
     let response = if bridge.url.is_empty() {
@@ -242,9 +304,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_languages_are_the_codes_of_google_translate() {
+        assert_eq!(language("JA"), Some("ja"));
+        assert_eq!(language("en-US"), Some("en"));
+        assert_eq!(language("zh"), Some("zh-CN"));
+        assert_eq!(language("zh-tw"), Some("zh-TW"));
+        assert_eq!(language("he"), Some("iw"));
+        assert_eq!(language("auto"), Some("auto"));
+        assert_eq!(language("xx"), None);
+        assert_eq!(language(""), None);
+    }
+
+    #[test]
     fn the_request_has_the_text_the_languages_and_the_advanced_model() {
         assert_eq!(
-            request("姉弟", Lang::Japanese, Lang::English),
+            request("姉弟", "ja", "en"),
             r#"[[["MkEWBc","[[\"姉弟\",\"ja\",\"en\",1,null,1],[]]",null,"generic"]]]"#
         );
     }
@@ -323,22 +397,37 @@ mod tests {
         assert_eq!(translated, "Siblings");
     }
 
-    #[tokio::test]
-    async fn a_background_translation_waits_for_the_ones_a_person_waits_for() {
-        let guard = Foreground::begin();
+    /// When `waiting` is asked while `first` is being asked, and when `first` is done: `waiting` only after it.
+    async fn waits_for(first: &'static std::sync::atomic::AtomicUsize, waiting: Priority) {
+        let guard = Counted::begin(first);
         let started = std::time::Instant::now();
-        let background = tokio::spawn(async {
+        let task = tokio::spawn(async move {
             // a bridge that is down: the answer is an error, only the time it was asked at matters
-            let _ = translate_background(&reqwest::Client::new(), Bridge { url: "http://127.0.0.1:1", token: "" }, "姉弟", Lang::Japanese, Lang::English).await;
+            let _ = translate_as(&reqwest::Client::new(), Bridge { url: "http://127.0.0.1:1", token: "" }, "姉弟", "ja", "en", waiting).await;
             std::time::Instant::now()
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        assert!(!background.is_finished(), "it waits while a search is being translated");
+        assert!(!task.is_finished(), "{waiting:?} waits while the first is being asked");
         drop(guard);
 
-        let asked_at = background.await.unwrap();
+        let asked_at = task.await.unwrap();
         assert!(asked_at.duration_since(started) >= std::time::Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn a_background_translation_waits_for_the_ones_a_person_waits_for() {
+        waits_for(&SEARCHES, Priority::Background).await;
+    }
+
+    #[tokio::test]
+    async fn a_background_translation_waits_for_the_requests_too() {
+        waits_for(&REQUESTS, Priority::Background).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_the_translations_of_the_searches() {
+        waits_for(&SEARCHES, Priority::Request).await;
     }
 
     #[tokio::test]
@@ -353,7 +442,7 @@ mod tests {
         let answer = ")]}'\n\n421\n[[\"wrb.fr\",\"MkEWBc\",\"[[null,null,null,[[[0,[[[null,8]],[true]]]],8],null,null,[\\\"パエトーン強襲戦\\\",\\\"ja\\\",\\\"en\\\",true,null,1]],[[[null,null,null,null,null,[[\\\"Assault on Phaeton\\\",null,null,null,null,null,\\\"パエトーン強襲戦\\\",1]],null,null,null,[]]],\\\"en\\\",1,\\\"ja\\\",[\\\"パエトーン強襲戦\\\",\\\"ja\\\",\\\"en\\\",true,null,1]],\\\"ja\\\",null,null,null,null,[[[0],[[6,1]]]]]\",null,null,null,\"generic\"],[\"di\",382]]\n25\n[[\"e\",4,null,null,505]]\n";
 
         // the mark of this answer is 0: the classic model made it
-        assert_eq!(parse_answer(answer), Some(Answer { text: "Assault on Phaeton".into(), classic: true }));
+        assert_eq!(parse_answer(answer), Some(Answer { text: "Assault on Phaeton".into(), classic: true, source: Some("ja".into()) }));
         assert_eq!(parse_answer(")]}'\n\n25\n[[\"e\",4,null,null,505]]\n"), None);
         assert_eq!(parse_answer(""), None);
     }
