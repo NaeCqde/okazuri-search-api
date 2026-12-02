@@ -191,6 +191,12 @@ Google 翻訳を尋ねる順番は、検索の中の呼び出し、`/google/tran
 `save=off`(既定は `on`)を付けると、日本語と英語の組み合わせでも、Google 翻訳が作った翻訳を保存しません(`"saved": false`。保存済みの翻訳があれば、それは答えに使います。`/google/translate` だけです)。
 
 `/google/translate` は高度モデルの翻訳だけを返します。トークンが認められず、3 回尋ねてもクラシックモデルが答えたときは、翻訳を返さずエラー(502)にします。答えの `classic` は、ブリッジを使わない設定のときだけ `true` になります。
+
+クラシックモデルが 1 回でも答えたテキストは、警告の行に残ります(`log.queries` が `errors` の既定でも、テキストと回数が入ります)。
+
+```
+Google Translate: the classic model answered "안녕하세요" (ko to ja): 3 of 3 times
+```
 翻訳で答え、`live=force` は Google に改めて尋ねます。Google 翻訳には **`live=off` はありません**(422 です)。保存済みの翻訳がなければ、いつも尋ねるからです
 (検索では、Google の部分に限り `off` は `diff` として扱います。`/auto/translate` も `off` を断ります)。反対向きに保存された翻訳も、そのタイトルが文全体なら
 答えに使います(`十` → `Ten` を保存済みなら、`Ten` → `十` も答えられます)。日本語から英語への翻訳は `The` で始めません(`The Phaethon Assault` →
