@@ -278,8 +278,11 @@ async fn translate_text(client: &reqwest::Client, bridge: Bridge<'_>, text: &str
         answer = ask(client, bridge, text, from, to).await?;
     }
 
+    // a pair that the Advanced model has gets no classic answer: it is an error (a bridge is the only way to ask the Advanced model)
     if answer.classic && !bridge.url.is_empty() {
-        text_log!(warn, "Google Translate: the classic model answered {text:?} {attempts} times: its answer is taken"; "Google Translate: the classic model answered {attempts} times: its answer is taken");
+        text_log!(warn, "Google Translate: the classic model answered {text:?} {attempts} times: it is an error"; "Google Translate: the classic model answered {attempts} times: it is an error");
+
+        return Err(format!("Google Translate: the classic model answered {attempts} times, not the Advanced one"));
     }
 
     Ok(answer)
@@ -507,12 +510,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_classic_answer_is_taken_after_the_last_try() {
+    async fn the_classic_answer_after_the_last_try_is_an_error() {
         let (url, asked) = google(usize::MAX).await;
 
-        let translated = translate(&reqwest::Client::new(), Bridge { url: &url, token: "" }, "姉弟", Lang::Japanese, Lang::English).await.unwrap();
+        let error = translate(&reqwest::Client::new(), Bridge { url: &url, token: "" }, "姉弟", Lang::Japanese, Lang::English).await.unwrap_err();
 
-        assert_eq!(translated, "Siblings (classic)");
+        assert!(error.contains("classic"), "{error}");
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), ATTEMPTS);
     }
 
