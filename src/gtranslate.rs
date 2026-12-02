@@ -248,7 +248,19 @@ pub async fn translate_as(client: &reqwest::Client, bridge: Bridge<'_>, text: &s
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
-    translate_text(client, bridge, text, from, to).await
+    let answer = translate_text(client, bridge, text, from, to).await?;
+
+    if answer.classic {
+        // the request that scoped `CLASSIC` (`/google/translate`) says it in its answer
+        let _ = CLASSIC.try_with(|flag| flag.set(true));
+    }
+
+    Ok(answer)
+}
+
+tokio::task_local! {
+    /// Whether the classic model made a translation of the request that scoped it (`/google/translate` says it as `classic` in the answer).
+    pub static CLASSIC: std::cell::Cell<bool>;
 }
 
 async fn translate_text(client: &reqwest::Client, bridge: Bridge<'_>, text: &str, from: &str, to: &str) -> Result<Answer, String> {
