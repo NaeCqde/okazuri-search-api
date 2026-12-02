@@ -1,7 +1,7 @@
 # 変更点
 
-最新の変更(`translate: a classic answer after the last try is an error`)の内容です。このファイルはコミットごとに書き直します。
+最新の変更(`translate: a text that the classic model answered even once is logged with the count`)の内容です。このファイルはコミットごとに書き直します。
 
 ## やったこと
 
-`GET /google/translate` は、3 回尋ねてもクラシックモデルが答えたとき、その答えを返さずエラー(502)にします(ブリッジを使わない設定を除く)。
+クラシックモデルが 1 回でも答えたテキストは、警告の行にテキスト・言語の組み合わせ・回数を残します(`log.queries` が既定の `errors` でも入ります)。3 回ともクラシックだったときは、これまでどおりエラー(502)です。
