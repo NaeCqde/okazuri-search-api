@@ -315,24 +315,33 @@ async fn google_translate(State(state): State<Arc<AppState>>, Query(params): Que
         _ => None,
     };
 
-    if let Some(lang) = saved_pair {
-        return match engine.translate_google_request(&text, lang, live, save).await {
-            Ok((found, saved)) => {
-                let to = lang.other();
+    crate::gtranslate::CLASSIC
+        .scope(std::cell::Cell::new(false), async {
+            if let Some(lang) = saved_pair {
+                return match engine.translate_google_request(&text, lang, live, save).await {
+                    Ok((found, saved)) => {
+                        let to = lang.other();
+                        let classic = crate::gtranslate::CLASSIC.with(|flag| flag.get());
 
-                json(
-                    StatusCode::OK,
-                    &serde_json::json!({ "input": text.trim(), "from": lang.code(), "to": to.code(), "translation": found.text(to), "saved": saved }),
-                )
+                        json(
+                            StatusCode::OK,
+                            &serde_json::json!({ "input": text.trim(), "from": lang.code(), "to": to.code(), "translation": found.text(to), "saved": saved, "classic": classic }),
+                        )
+                    }
+                    Err(e) => google_failed(&text, &e.to_string()),
+                };
             }
-            Err(e) => google_failed(&text, &e.to_string()),
-        };
-    }
 
-    match engine.translate_google_free(&text, &from, &to).await {
-        Ok((translation, found)) => json(StatusCode::OK, &serde_json::json!({ "input": text.trim(), "from": found, "to": to, "translation": translation, "saved": false })),
-        Err(e) => google_failed(&text, &e.to_string()),
-    }
+            match engine.translate_google_free(&text, &from, &to).await {
+                Ok((translation, found)) => {
+                    let classic = crate::gtranslate::CLASSIC.with(|flag| flag.get());
+
+                    json(StatusCode::OK, &serde_json::json!({ "input": text.trim(), "from": found, "to": to, "translation": translation, "saved": false, "classic": classic }))
+                }
+                Err(e) => google_failed(&text, &e.to_string()),
+            }
+        })
+        .await
 }
 
 fn google_failed(text: &str, e: &str) -> Response {
