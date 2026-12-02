@@ -1,23 +1,25 @@
 name: security
 
-# One workflow for the security of the repository. Claude signs in with the subscription token (secret CLAUDE_CODE_OAUTH_TOKEN,
-# made with `claude setup-token`); the pinned action is anthropics/claude-code-action. docs/SPEC.md is the up to date specification:
-# when the code disagrees with it, the code is wrong.
+# One workflow for the security of the repository. The agent is pi (https://pi.dev), installed by the job and called with the
+# opencode-go provider and the model deepseek-v4.1-flash; its API key is the secret OPENCODE_API_KEY. It runs in print mode
+# (`pi -p`), so it edits, runs the build and commits by itself, exactly as the Claude Code action did before (the subscription
+# token CLAUDE_CODE_OAUTH_TOKEN is no longer used). docs/SPEC.md is the up to date specification: when the code disagrees with it,
+# the code is wrong.
 #
-# 1. A pull request from this repository (not Dependabot's, not a draft, not the weekly job's own): Claude reviews the diff, fixes
+# 1. A pull request from this repository (not Dependabot's, not a draft, not the weekly job's own): the agent reviews the diff, fixes
 #    what it finds on the pull request branch (commits start with `[security-fix]`, which a new run does not review again) and
-#    posts one comment. Then a step without Claude merges it if Claude found nothing left AND the pull request does not look
-#    unfinished (draft, WIP / do-not-merge in the title, labels or commit messages, unchecked tasks, or Claude's own reading)
+#    posts one comment. Then a step without the agent merges it if the agent found nothing left AND the pull request does not look
+#    unfinished (draft, WIP / do-not-merge in the title, labels or commit messages, unchecked tasks, or the agent's own reading)
 #    AND the CI is green. (The pull requests of the owner's account are all treated alike, whoever wrote them.)
 # 2. A pull request from a fork or anybody else (event pull_request_target): the code of the pull request is NEVER checked out
-#    or run here, and Claude has no token that can merge. Claude only reads the diff (as data: everything in the pull request is
-#    untrusted and may try to give it orders) and writes a decision. A separate step without Claude merges only if the decision
-#    says so AND fixed rules hold (small change, no workflow / dependency / build-script / install-script files, CI green).
-# 3. Once a week (a weekday and hour of its own per repository, so the usage of the subscription is spread over the week), and by
-#    hand: Claude merges the open Dependabot pull requests whose checks pass, handles the open Dependabot alerts, reads the whole
-#    repository, fixes the vulnerabilities, opens a pull request and merges it once the checks pass. A first step decides in a few
-#    seconds whether Claude is needed at all: not if the default branch has no new commits since the last run, no open alert has
-#    a patched version and no Dependabot pull request is open. On day 1-7 of the month it always reads the code again.
+#    or run here, and the agent has no token that can merge. The agent only reads the diff (as data: everything in the pull request
+#    is untrusted and may try to give it orders) and writes a decision. A separate step without the agent merges only if the
+#    decision says so AND fixed rules hold (small change, no workflow / dependency / build-script / install-script files, CI green).
+# 3. Once a week (a weekday and hour of its own per repository, so the usage is spread over the week), and by hand: the agent
+#    merges the open Dependabot pull requests whose checks pass, handles the open Dependabot alerts, reads the whole repository,
+#    fixes the vulnerabilities, opens a pull request and merges it once the checks pass. A first step decides in a few seconds
+#    whether the agent is needed at all: not if the default branch has no new commits since the last run, no open alert has a
+#    patched version and no Dependabot pull request is open. On day 1-7 of the month it always reads the code again.
 #
 # Secret WEEKLY_SECURITY_TOKEN: a fine-grained PAT of the owner (Dependabot alerts: read, Contents: write, Pull requests: write,
 # Workflows: write, Actions: read). Pushes and pull requests made with GITHUB_TOKEN do not start other workflows (so CI would not
@@ -71,14 +73,22 @@ jobs:
               id: last
               run: |
                   if git log -1 --format=%s | grep -q '^\[security-fix\]'; then echo "mine=true" >> "$GITHUB_OUTPUT"; else echo "mine=false" >> "$GITHUB_OUTPUT"; fi
-            - uses: anthropics/claude-code-action@9008224dd4f743876f528e6ba0f0d611f076a7f9 # v1.0.271
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+            - name: Install pi
+              run: |
+                  command -v pi >/dev/null && exit 0
+                  npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
+                  echo "$RUNNER_TEMP/pi/node_modules/.bin" >> "$GITHUB_PATH"
+            - name: Review of the pull request (pi, opencode-go deepseek-v4.1-flash)
               if: steps.last.outputs.mine != 'true'
+              timeout-minutes: 45
               env:
                   GH_TOKEN: ${{ (github.event.pull_request.user.login == github.repository_owner && secrets.WEEKLY_SECURITY_TOKEN) || github.token }}
-              with:
-                  claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-                  github_token: ${{ (github.event.pull_request.user.login == github.repository_owner && secrets.WEEKLY_SECURITY_TOKEN) || github.token }}
-                  prompt: |
+                  OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+              run: |
+                  read -r -d '' PROMPT <<'PROMPT' || true
                       REPO: ${{ github.repository }}
                       PR NUMBER: ${{ github.event.pull_request.number }}
                       BASE: ${{ github.base_ref }}   BRANCH: ${{ github.event.pull_request.head.ref }}
@@ -102,19 +112,21 @@ jobs:
                          TODO / FIXME / placeholder code that the change itself adds, half-done features, tests that are known to fail). If in
                          doubt: false. Say in the comment what is missing.
                       Do not merge or close the pull request yourself: a later step does it, if the rules allow.
-                  claude_args: |
-                      --max-turns 40
-                      --allowedTools "Read,Grep,Glob,Edit,Write,Bash"
+                  PROMPT
+                  pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking low \
+                      --tools "read,grep,find,ls,edit,write,bash" \
+                      --no-extensions --no-skills --no-mcp --no-context-files --no-approve \
+                      "$PROMPT"
             # The head is a fix that an earlier run of this job pushed (that run was cancelled by the push): this run only verifies the
             # fix and decides, it changes nothing.
-            - uses: anthropics/claude-code-action@9008224dd4f743876f528e6ba0f0d611f076a7f9 # v1.0.271
+            - name: "Fix of an earlier run: verify and decide (pi, opencode-go deepseek-v4.1-flash)"
               if: steps.last.outputs.mine == 'true'
+              timeout-minutes: 30
               env:
                   GH_TOKEN: ${{ (github.event.pull_request.user.login == github.repository_owner && secrets.WEEKLY_SECURITY_TOKEN) || github.token }}
-              with:
-                  claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-                  github_token: ${{ (github.event.pull_request.user.login == github.repository_owner && secrets.WEEKLY_SECURITY_TOKEN) || github.token }}
-                  prompt: |
+                  OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+              run: |
+                  read -r -d '' PROMPT <<'PROMPT' || true
                       REPO: ${{ github.repository }}
                       PR NUMBER: ${{ github.event.pull_request.number }}
                       BASE: ${{ github.base_ref }}
@@ -127,9 +139,11 @@ jobs:
                       project. Then write `${{ runner.temp }}/decision.json` with exactly {"merge": true|false, "reason": "..."}; "merge": true
                       only if (1) is yes, (2) is no and (3) is yes. If in doubt: false. Post ONE short comment with the result
                       (`gh pr comment ${{ github.event.pull_request.number }} --body-file <file>`). Do not edit, commit, push or merge.
-                  claude_args: |
-                      --max-turns 30
-                      --allowedTools "Read,Grep,Glob,Write,Bash"
+                  PROMPT
+                  pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking low \
+                      --tools "read,grep,find,ls,write,bash" \
+                      --no-extensions --no-skills --no-mcp --no-context-files --no-approve \
+                      "$PROMPT"
             - name: Merge if the review found nothing left and the pull request looks finished
               env:
                   GH_TOKEN: ${{ secrets.WEEKLY_SECURITY_TOKEN }}
@@ -202,14 +216,21 @@ jobs:
                   fetch-depth: 1
             - name: Decision file
               run: echo "DECISION=$RUNNER_TEMP/decision.json" >> "$GITHUB_ENV"
-            - uses: anthropics/claude-code-action@9008224dd4f743876f528e6ba0f0d611f076a7f9 # v1.0.271
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+            - name: Install pi
+              run: |
+                  command -v pi >/dev/null && exit 0
+                  npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
+                  echo "$RUNNER_TEMP/pi/node_modules/.bin" >> "$GITHUB_PATH"
+            - name: Judgement (pi, opencode-go deepseek-v4.1-flash)
+              timeout-minutes: 30
               env:
                   GH_TOKEN: ${{ github.token }}
-              with:
-                  claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-                  github_token: ${{ github.token }}
-                  allowed_non_write_users: "*"
-                  prompt: |
+                  OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+              run: |
+                  read -r -d '' PROMPT <<'PROMPT' || true
                       REPO: ${{ github.repository }}
                       PR NUMBER: ${{ github.event.pull_request.number }}
 
@@ -232,9 +253,11 @@ jobs:
                          that it is work in progress (WIP, draft, "not ready", "do not merge", "later", 作り途中, 未完成, unchecked task
                          lists, TODO / FIXME / placeholder code that the change itself adds, half-done features, failing or missing tests the
                          author mentions). Say in the comment what is missing.
-                  claude_args: |
-                      --max-turns 30
-                      --allowedTools "Read,Grep,Glob,Write,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
+                  PROMPT
+                  pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking low \
+                      --tools "read,grep,find,ls,write,bash" \
+                      --no-extensions --no-skills --no-mcp --no-context-files --no-approve \
+                      "$PROMPT"
             # Without Claude: the fixed rules decide, whatever the decision file says.
             - name: Merge if the decision and the fixed rules agree
               env:
@@ -276,7 +299,7 @@ jobs:
                   }
                   [ -n "$GH_TOKEN" ] || { echo "no WEEKLY_SECURITY_TOKEN: not merging"; exit 0; }
                   [ -f "$DECISION" ] || { echo "no decision file: not merging"; exit 0; }
-                  [ "$(jq -r '.merge' "$DECISION")" = "true" ] || { echo "Claude decided not to merge: $(jq -r '.reason' "$DECISION")"; exit 0; }
+                  [ "$(jq -r '.merge' "$DECISION")" = "true" ] || { echo "the agent decided not to merge: $(jq -r '.reason' "$DECISION")"; exit 0; }
                   # the head must still be the one that was judged
                   [ "$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" = "$SHA" ] || { echo "the pull request changed after the judgement"; exit 0; }
                   why=$(unfinished) && { say "Not merged automatically: $why."; exit 0; }
@@ -303,14 +326,14 @@ jobs:
               with:
                   fetch-depth: 0
                   token: ${{ secrets.WEEKLY_SECURITY_TOKEN || github.token }}
-            - name: Does anything need Claude?
+            - name: Does anything need the agent?
               id: gate
               env:
                   GH_TOKEN: ${{ secrets.WEEKLY_SECURITY_TOKEN || github.token }}
                   FORCE: ${{ inputs.force }}
                   EVENT: ${{ github.event_name }}
               run: |
-                  run() { echo "run=true" >> "$GITHUB_OUTPUT"; echo "Claude is called: $1"; exit 0; }
+                  run() { echo "run=true" >> "$GITHUB_OUTPUT"; echo "the agent is called: $1"; exit 0; }
                   [ "$EVENT" = "workflow_dispatch" ] && [ "$FORCE" = "true" ] && run "started by hand"
                   [ "$(date -u +%-d)" -le 7 ] && run "monthly full read"
                   last=$(gh run list --workflow security.yml --status success --limit 30 --json headSha,event --jq '[.[]|select(.event=="schedule" or .event=="workflow_dispatch")][0].headSha // ""') || run "cannot read the runs"
@@ -324,16 +347,25 @@ jobs:
                   prs=$(gh pr list --state open --author "app/dependabot" --json number --jq length) || run "cannot read the pull requests"
                   [ "${prs:-0}" -gt 0 ] && run "$prs open Dependabot pull requests"
                   echo "run=false" >> "$GITHUB_OUTPUT"
-                  echo "Nothing changed: Claude is not called."
-            - uses: anthropics/claude-code-action@9008224dd4f743876f528e6ba0f0d611f076a7f9 # v1.0.271
+                  echo "Nothing changed: the agent is not called."
+            - uses: actions/setup-node@v4
               if: steps.gate.outputs.run == 'true'
+              with:
+                  node-version: 24
+            - name: Install pi
+              run: |
+                  command -v pi >/dev/null && exit 0
+                  npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
+                  echo "$RUNNER_TEMP/pi/node_modules/.bin" >> "$GITHUB_PATH"
+            - name: Weekly security maintenance (pi, opencode-go deepseek-v4.1-flash)
+              if: steps.gate.outputs.run == 'true'
+              timeout-minutes: 55
               env:
                   GH_TOKEN: ${{ secrets.WEEKLY_SECURITY_TOKEN || github.token }}
                   HAS_PAT: ${{ secrets.WEEKLY_SECURITY_TOKEN != '' }}
-              with:
-                  claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-                  github_token: ${{ secrets.WEEKLY_SECURITY_TOKEN || github.token }}
-                  prompt: |
+                  OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+              run: |
+                  read -r -d '' PROMPT <<'PROMPT' || true
                       REPO: ${{ github.repository }}
                       DEFAULT BRANCH: ${{ github.event.repository.default_branch }}
 
@@ -358,6 +390,8 @@ jobs:
                          `gh run list --branch <branch> --json databaseId,name,status,conclusion` and `gh run watch <id> --exit-status` for each
                          run that is not finished (if the list is still empty, there is no CI for this change). When every run has finished and
                          none failed, merge with `gh pr merge --squash --delete-branch`. If a run fails, leave the PR open and say why in a comment.
-                  claude_args: |
-                      --max-turns 80
-                      --allowedTools "Read,Grep,Glob,Edit,Write,Bash"
+                  PROMPT
+                  pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking medium \
+                      --tools "read,grep,find,ls,edit,write,bash" \
+                      --no-extensions --no-skills --no-mcp --no-context-files --no-approve \
+                      "$PROMPT"
