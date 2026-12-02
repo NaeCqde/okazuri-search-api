@@ -269,20 +269,29 @@ async fn translate_text(client: &reqwest::Client, bridge: Bridge<'_>, text: &str
     let sent = sent_text(text);
     let text = sent.as_ref();
     let mut answer = ask(client, bridge, text, from, to).await?;
+    // how many of the answers were the classic model's (a token that Google did not honour)
+    let mut classic = usize::from(answer.classic);
 
-    for attempt in 2..=attempts {
+    for _ in 2..=attempts {
         if !answer.classic {
             break;
         }
-        text_log!(info, "Google Translate: the classic model answered {text:?} (the token was not honoured): try {attempt} of {attempts}"; "Google Translate: the classic model answered (the token was not honoured): try {attempt} of {attempts}");
         answer = ask(client, bridge, text, from, to).await?;
+        classic += usize::from(answer.classic);
+    }
+
+    // every text that the classic model answered even once, with how many of the answers it made (`from` to `to`); a warning, so
+    // the text is in the line while `log.queries` is `errors` (the default)
+    if classic > 0 && !bridge.url.is_empty() {
+        text_log!(
+            warn,
+            "Google Translate: the classic model answered {text:?} ({from} to {to}): {classic} of {attempts} times"; "Google Translate: the classic model answered ({from} to {to}): {classic} of {attempts} times"
+        );
     }
 
     // a pair that the Advanced model has gets no classic answer: it is an error (a bridge is the only way to ask the Advanced model)
     if answer.classic && !bridge.url.is_empty() {
-        text_log!(warn, "Google Translate: the classic model answered {text:?} {attempts} times: it is an error"; "Google Translate: the classic model answered {attempts} times: it is an error");
-
-        return Err(format!("Google Translate: the classic model answered {attempts} times, not the Advanced one"));
+        return Err(format!("Google Translate: the classic model answered {classic} of {attempts} times, not the Advanced one"));
     }
 
     Ok(answer)
