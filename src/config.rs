@@ -287,7 +287,9 @@ pub struct DistributeConfig {
     pub token: String,
     /// Of a worker: the address of the host (`http://100.67.47.81:8010`).
     pub host: String,
-    /// Of the host: how many workers there are (the verification cuts its pages for them).
+    /// Ignored: how many workers there are used to be typed here. The host counts the workers it is hearing
+    /// from instead (a worker silent for longer than `LOST_AFTER` stops being counted), so the config file never
+    /// has to change when a worker joins or dies. Kept so an old file still parses.
     pub workers: usize,
     /// Of the host: how many pages a job of the crawl reads before the worker answers (they are read one after another; 0 is one page). The pages are
     /// what a site limits (a request each), whatever the works on them are, and the saved place and the pages that were read are kept for pages.

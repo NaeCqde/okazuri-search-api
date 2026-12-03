@@ -236,8 +236,18 @@ impl Hub {
     }
 
     /// A worker says it is alive.
-    fn alive(&self, worker: &str) {
+    pub(crate) fn heard_of(&self, worker: &str) {
         self.queue.lock().unwrap().seen.insert(worker.to_string(), Instant::now());
+    }
+
+    /// The machines the host may put a job on: the workers it heard of within `LOST_AFTER`, each name counted
+    /// once, plus the host itself, which reads pages of its own in `work_local` and so is always there. Whoever
+    /// asks for a job is recorded in `seen`, the host under the name `HOST` included, so that name is skipped
+    /// here and added as the +1 instead of counted twice. A worker silent for `LOST_AFTER` is already the one
+    /// whose jobs were given to another worker, so counting it would promise more jobs than there are machines
+    /// to read them.
+    pub(crate) fn alive(&self) -> usize {
+        self.queue.lock().unwrap().seen.iter().filter(|(name, at)| *name != HOST && at.elapsed() < LOST_AFTER).count() + 1
     }
 
     fn allows(&self, headers: &HeaderMap) -> bool {
@@ -354,7 +364,7 @@ pub async fn workers(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 pub async fn alive(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let Some(hub) = state.hub.clone().filter(|hub| hub.allows(&headers)) else { return StatusCode::UNAUTHORIZED };
 
-    hub.alive(headers.get("x-worker").and_then(|value| value.to_str().ok()).unwrap_or("unnamed"));
+    hub.heard_of(headers.get("x-worker").and_then(|value| value.to_str().ok()).unwrap_or("unnamed"));
 
     StatusCode::OK
 }
@@ -618,5 +628,28 @@ mod tests {
         };
         hub.report(id, Done::Probe(Vec::new()));
         assert!(matches!(plain.await.unwrap().unwrap(), Done::Probe(_)));
+    }
+
+    #[tokio::test]
+    async fn the_host_counts_the_workers_it_heard_of_within_lost_after() {
+        let hub = Arc::new(Hub::new("t".to_string()));
+
+        // no worker has been heard of yet: the host is the only machine that reads
+        assert_eq!(hub.alive(), 1);
+
+        hub.heard_of("w1");
+        hub.heard_of("w1"); // heard of twice, counted once
+        assert!(hub.take("A", "step", "w2").is_none(), "nothing waits, w2 is heard of all the same");
+        assert!(hub.take("A", "step", HOST).is_none(), "the host asks for a job of its own, and is heard of by that");
+        assert_eq!(hub.alive(), 3, "w1, w2 and the host, the host not counted twice");
+
+        // w1 has been silent for longer than LOST_AFTER: the jobs it had were already given to another worker
+        hub.queue.lock().unwrap().seen.insert("w1".to_string(), Instant::now().checked_sub(LOST_AFTER + Duration::from_secs(1)).unwrap_or_else(Instant::now));
+        assert_eq!(hub.alive(), 2, "w2 and the host");
+
+        // it answers again: the heartbeat is a new instant, not the kept one
+        hub.heard_of("w1");
+        hub.heard_of(HOST); // even a worker that calls itself "host" is the +1, not a second machine
+        assert_eq!(hub.alive(), 3);
     }
 }

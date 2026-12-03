@@ -645,6 +645,11 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
     if !matches!(config.distribute.role.as_str(), "off" | "host" | "worker") {
         return Err(format!("[distribute] role must be off, host or worker, not {:?}", config.distribute.role).into());
     }
+    if config.distribute.role == "host" {
+        // the jobs and the batches are cut for the machines that are answering the hub, not for a number typed
+        // in the config file (kept so an old file still parses, see [distribute] workers)
+        log::info!("distribute: the workers counted are the ones alive in the hub, [distribute] workers ({}) is ignored", config.distribute.workers);
+    }
 
     // a worker, and a process that does not keep the text index, only read pages: they answer /health and nothing else
     let lean = config.distribute.role == "worker" || std::env::var("OKAZURI_TEXT_INDEX").is_ok_and(|value| value == "off");
@@ -699,9 +704,9 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
 
         if let Some(hub) = &hub {
             crawler = crawler
-                .with_hub(hub.clone(), config.distribute.workers * 2, config.distribute.job_pages, config.distribute.job_seconds)
+                .with_hub(hub.clone(), config.distribute.job_pages, config.distribute.job_seconds)
                 .with_probe_sites(verifier.as_ref().map(|verifier| verifier.site_names()).unwrap_or_default());
-            verifier = verifier.map(|verifier| verifier.with_hub(hub.clone(), config.distribute.workers));
+            verifier = verifier.map(|verifier| verifier.with_hub(hub.clone()));
         }
         if config.distribute.role == "worker" {
             crawler = crawler.with_remote(crate::dist::Remote::new(&config.distribute));
@@ -729,7 +734,7 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
     } else if let (true, Some(engine)) = (background.verify, engine.clone()) {
         let mut verifier = Verifier::new(engine.clone(), config.crawl.verify.clone(), &config.crawl.disabled_sites)?;
         if let Some(hub) = &hub {
-            verifier = verifier.with_hub(hub.clone(), config.distribute.workers);
+            verifier = verifier.with_hub(hub.clone());
         }
         if config.distribute.role == "worker" {
             let crawler = Arc::new(Crawler::new(engine.clone(), config.crawl.clone())?);
