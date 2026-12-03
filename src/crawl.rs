@@ -273,7 +273,7 @@ pub struct Crawler {
     /// What is learned of the numbers of the tags of AsmHentai and HentaiEra, by the index of the site.
     learners: std::sync::Mutex<HashMap<usize, Arc<tokio::sync::Mutex<Learner>>>>,
     /// The host of workers (`[distribute]`): the pages are read by the workers.
-    hub: Option<(Arc<crate::dist::Hub>, usize)>,
+    hub: Option<Arc<crate::dist::Hub>>,
     /// With workers: how many pages a job of the first walk reads (`[distribute] job_pages`).
     job_pages: usize,
     /// With workers: the longest a job of the first walk reads, in seconds (`[distribute] job_seconds`).
@@ -366,10 +366,10 @@ impl Crawler {
         self.engine.store().save_site_tag_name(website, attribute, id, name).await.is_ok()
     }
 
-    /// The pages of the sites are read by the workers of this host: the first walk of a numbered list is cut in jobs of `job_pages` pages (up to `lookahead` of them wait
-    /// or run at a time) that any worker takes.
-    pub fn with_hub(mut self, hub: Arc<crate::dist::Hub>, lookahead: usize, job_pages: usize, job_seconds: u64) -> Self {
-        self.hub = Some((hub, lookahead.max(2)));
+    /// The pages of the sites are read by the workers of this host: the first walk of a numbered list is cut in jobs of `job_pages` pages that any worker takes, twice
+    /// as many of them waiting or running as there are workers alive in the hub (a worker that stopped answering is not counted any more).
+    pub fn with_hub(mut self, hub: Arc<crate::dist::Hub>, job_pages: usize, job_seconds: u64) -> Self {
+        self.hub = Some(hub);
         self.job_pages = job_pages;
         self.job_seconds = job_seconds;
         self
@@ -560,13 +560,14 @@ impl Crawler {
         })
     }
 
-    /// The first walk of a numbered list by the host of workers: the pages are given out in ranges of `job_pages` (at most `lookahead` of them out at a time), the
+    /// The first walk of a numbered list by the host of workers: the pages are given out in ranges of `job_pages` (at most twice as many of them out as there are workers
+    /// alive, counted again at each round so a worker that joined or died changes it right away), the
     /// workers read them in any order, and what is read is kept as ranges in the database (the place a restart goes on from is the first page that is not read). The
     /// list is read when a job meets its end (an empty page, a page that is the one before) and every page before it is read. A list that the site can give with the oldest
     /// works first is read so, since its pages do not move while it is read.
     async fn walk_ranges(&self, index: usize, source: &Source, _lane: &Lane) -> std::result::Result<Walk, String> {
         let name = self.engine.site(index).def.name;
-        let Some((hub, lookahead)) = self.hub.clone() else { return Err("no workers".to_string()) };
+        let Some(hub) = self.hub.clone() else { return Err("no workers".to_string()) };
         let store = self.engine.store();
         let mut done = Ranges::new(&store.crawl_ranges(name).await.map_err(|e| e.to_string())?);
         // the rows are one for each job of the walks before: they are written as the joined ranges
@@ -591,6 +592,9 @@ impl Crawler {
         }
 
         loop {
+            // counted again at each round: the workers are as many as are answering now, and two jobs each
+            // so a job that runs longer than its pages need does not leave a worker idle
+            let lookahead = hub.alive().max(1) * 2;
             while tasks.len() < lookahead {
                 let start = next_free(&done, &pending, from);
                 if end.is_some_and(|end| start >= end) {
@@ -658,7 +662,7 @@ impl Crawler {
         if end.is_some_and(|end| done.first_gap(1) > end) {
             // the boundaries of pages that were read out of order while the top grew are read again, then the list is read
             if check {
-                self.gap_pass(index, source, &hub, lookahead).await?;
+                self.gap_pass(index, source, &hub).await?;
             }
             store.mark_crawled(name, unix_now()).await.map_err(|e| e.to_string())?;
             walk.finished = true;
@@ -722,7 +726,7 @@ impl Crawler {
     /// not wait `retry_minutes` for every one of them. A ban of the address is not asked again.
     async fn step_again(&self, index: usize, source: &Source, cursor: &str, shard: (u64, u64), ids: (Option<u64>, Option<u64>), pages: usize, seconds: u64, oldest: bool) -> std::result::Result<Step, String> {
         // the host of workers: a worker reads the page (and tries again as a server on its own does)
-        if let Some((hub, _)) = &self.hub {
+        if let Some(hub) = &self.hub {
             let job = crate::dist::Job::Step { cursor: cursor.to_string(), shard, ids, pages, seconds, oldest };
 
             return match hub.submit(self.engine.site(index).def.name, job).await? {
@@ -1417,7 +1421,7 @@ mod tests {
         let hub = Arc::new(crate::dist::Hub::new("token".to_string()));
         // the gap check reads the top of the list too: these tests count the requests of the ranges alone (`gap_tests.rs` has the ones of the check)
         let config = CrawlConfig { gap_check: false, ..CrawlConfig::default() };
-        let crawler = Arc::new(Crawler::with_sources(engine, config, vec![("Listed".to_string(), source)]).unwrap().with_hub(hub.clone(), 3, pages_per_job, 0));
+        let crawler = Arc::new(Crawler::with_sources(engine, config, vec![("Listed".to_string(), source)]).unwrap().with_hub(hub.clone(), pages_per_job, 0));
 
         for worker in 0..2 {
             let (hub, crawler) = (hub.clone(), crawler.clone());
@@ -1433,6 +1437,12 @@ mod tests {
                 }
             });
         }
+
+        // the lookahead is the number of machines that are alive, so these workers are marked as heard of right
+        // away: a hub nothing has asked through yet only promises two pages of jobs at a time, and the walk of
+        // the test below counts the requests that reading them costs
+        hub.heard_of("test-0");
+        hub.heard_of("test-1");
 
         (crawler, store, hub)
     }
@@ -1472,9 +1482,10 @@ mod tests {
 
         assert!(walk.finished);
         assert_eq!(store.count_works().await.unwrap(), 14);
-        // pages 1, 2, 7 and the empty page(s) after: not pages 3 to 6 again
+        // pages 1, 2, 7 and the empty page(s) after: not pages 3 to 6 again. Three machines (the two workers and
+        // the host) put out two jobs of two pages each, so the pages from 7 on are asked for by at most six jobs
         let asked = hits.load(std::sync::atomic::Ordering::SeqCst) - before;
-        assert!(asked <= 6, "pages 3 to 6 are not read again: {asked} requests");
+        assert!(asked <= 12, "pages 3 to 6 are not read again: {asked} requests");
     }
 
     #[test]
