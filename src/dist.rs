@@ -240,14 +240,19 @@ impl Hub {
         self.queue.lock().unwrap().seen.insert(worker.to_string(), Instant::now());
     }
 
-    /// The machines the host may put a job on: the workers it heard of within `LOST_AFTER`, each name counted
+    /// The machines the host may put a job on: the workers it heard of within `LOST_AFTER`, each machine counted
     /// once, plus the host itself, which reads pages of its own in `work_local` and so is always there. Whoever
     /// asks for a job is recorded in `seen`, the host under the name `HOST` included, so that name is skipped
     /// here and added as the +1 instead of counted twice. A worker silent for `LOST_AFTER` is already the one
     /// whose jobs were given to another worker, so counting it would promise more jobs than there are machines
-    /// to read them.
+    /// to read them. The names carry the id of the process (`vultr-2738203`, see `worker_name`), so a machine
+    /// that was restarted is heard of under a new name while its old one waits `LOST_AFTER` to be dropped; the
+    /// machines are compared by their name without that id, or a restart would count as one more machine.
     pub(crate) fn alive(&self) -> usize {
-        self.queue.lock().unwrap().seen.iter().filter(|(name, at)| *name != HOST && at.elapsed() < LOST_AFTER).count() + 1
+        let queue = self.queue.lock().unwrap();
+        let machines: std::collections::HashSet<&str> = queue.seen.iter().filter(|(_, at)| at.elapsed() < LOST_AFTER).map(|(name, _)| machine_of(name)).filter(|machine| *machine != HOST).collect();
+
+        machines.len() + 1
     }
 
     fn allows(&self, headers: &HeaderMap) -> bool {
@@ -392,6 +397,15 @@ pub async fn work(engine: Arc<Engine>, crawler: Arc<Crawler>, config: Distribute
         tasks.spawn(worker_loop(engine.clone(), crawler.clone(), config.clone(), client.clone(), me.clone(), name.to_string(), "probe"));
     }
     while tasks.join_next().await.is_some() {}
+}
+
+/// The name of the machine in a worker's name: `vultr-2738203` is `vultr`. Anything that does not end in `-` and
+/// digits (a hand-set `x-worker`, a machine whose name ends in digits) is kept as it is.
+fn machine_of(worker: &str) -> &str {
+    match worker.rsplit_once('-') {
+        Some((machine, id)) if !machine.is_empty() && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) => machine,
+        _ => worker,
+    }
 }
 
 /// The name of this worker in the logs of the host: the name of the machine and the id of the process (`vultr-2738203`).
@@ -651,5 +665,14 @@ mod tests {
         hub.heard_of("w1");
         hub.heard_of(HOST); // even a worker that calls itself "host" is the +1, not a second machine
         assert_eq!(hub.alive(), 3);
+
+        // a machine that was restarted asks under a new id while its old name waits LOST_AFTER: one machine
+        hub.heard_of("vultr-2738203");
+        hub.heard_of("vultr-3066084");
+        assert_eq!(hub.alive(), 4, "w1, w2, the host and vultr once");
+
+        // a name that does not carry an id is a machine of its own
+        hub.heard_of("webarena");
+        assert_eq!(hub.alive(), 5);
     }
 }
