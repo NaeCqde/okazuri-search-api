@@ -22,7 +22,7 @@ pub struct Verifier {
     /// (index of the site in the engine, its name, how its pages say that a work is gone)
     sites: Vec<(usize, &'static str, GoneRule)>,
     /// The host of workers (`[distribute]`): the pages are looked at by the workers (this many at the same time).
-    hub: Option<(Arc<crate::dist::Hub>, usize)>,
+    hub: Option<Arc<crate::dist::Hub>>,
 }
 
 /// Every site that has a rule, by name. The legal sites (DLsite, FANZA) are left out: this program does not remove their works.
@@ -50,8 +50,10 @@ impl Verifier {
         Ok(Self { engine, config, sites, hub: None })
     }
 
-    pub fn with_hub(mut self, hub: Arc<crate::dist::Hub>, workers: usize) -> Self {
-        self.hub = Some((hub, workers.max(1)));
+    /// The workers of this host look at the pages: how many there are comes from the hub (the workers
+    /// heard of within its lost time), so a worker that died stops being planned for.
+    pub fn with_hub(mut self, hub: Arc<crate::dist::Hub>) -> Self {
+        self.hub = Some(hub);
         self
     }
 
@@ -109,8 +111,10 @@ impl Verifier {
     /// Looks at the pages of `name` that are due, `BATCH` of them at the most. Returns how many were looked at.
     async fn batch(&self, index: usize, name: &'static str, rule: GoneRule, works: u64, after: &mut String) -> Result<usize> {
         let before = now() - self.config.interval_days.max(1) as i64 * 86_400;
-        // with workers, a batch for each of them is taken at once
-        let count = BATCH * self.hub.as_ref().map_or(1, |(_, workers)| *workers as u64);
+        // with workers, a batch for each of them is taken at once; the workers are the ones the hub
+        // heard of, so a worker that stopped answering does not leave a share of the batch unasked
+        let workers = self.hub.as_ref().map(|hub| hub.alive()).unwrap_or(1);
+        let count = BATCH * workers as u64;
         let mut due = self.engine.store().due_checks(name, before, after, count).await?;
         if (due.len() as u64) < count && !after.is_empty() {
             // the end of the paths: go on from the first one again
@@ -124,10 +128,10 @@ impl Verifier {
         log::debug!("verify {name}: {} pages due, {} ms apart ({} works)", due.len(), spacing.as_millis(), works);
         let mut results = Vec::new();
 
-        if let Some((hub, workers)) = &self.hub {
+        if let Some(hub) = &self.hub {
             // each worker looks at its part of the batch, as far apart as one machine would, so the site sees one page in `spacing` from each of them
             // and the whole batch takes a worker's share of the time
-            let size = due.len().div_ceil(*workers).max(1);
+            let size = due.len().div_ceil(workers).max(1);
             let mut jobs = tokio::task::JoinSet::new();
             for part in due.chunks(size) {
                 let (hub, part) = (hub.clone(), part.to_vec());

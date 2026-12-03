@@ -365,7 +365,7 @@ async fn rig(grow: &Arc<Grow>, config: CrawlConfig, job_pages: usize, store: Opt
     let engine = Engine::with_sites(vec![Site::new(def("Listed", grow.port))], &search, store.clone(), crate::testing::romanizer_arc());
     let source = Source::Pages(format!("http://127.0.0.1:{}/list/{{n}}", grow.port));
     let hub = Arc::new(Hub::new("token".to_string()));
-    let crawler = Arc::new(Crawler::with_sources(engine, config, vec![("Listed".to_string(), source)]).unwrap().with_hub(hub.clone(), 3, job_pages, 0));
+    let crawler = Arc::new(Crawler::with_sources(engine, config, vec![("Listed".to_string(), source)]).unwrap().with_hub(hub.clone(), job_pages, 0));
     let fail_cursors: Arc<Mutex<HashSet<String>>> = Default::default();
 
     for worker in 0..2 {
@@ -627,7 +627,7 @@ async fn oldest_first_and_cursor_sites_get_no_rows_and_no_polls() {
     let engine = Engine::with_sites(vec![Site::new(def("Listed", port))], &search, store.clone(), crate::testing::romanizer_arc());
     let source = Source::WordPress(format!("http://127.0.0.1:{port}/wp/{{n}}?order=desc"));
     let hub = Arc::new(Hub::new("token".to_string()));
-    let crawler = Arc::new(Crawler::with_sources(engine, CrawlConfig::default(), vec![("Listed".to_string(), source.clone())]).unwrap().with_hub(hub.clone(), 3, 2, 0));
+    let crawler = Arc::new(Crawler::with_sources(engine, CrawlConfig::default(), vec![("Listed".to_string(), source.clone())]).unwrap().with_hub(hub.clone(), 2, 0));
     assert!(crawler.watched_sites().is_empty(), "no polls for a list that is read oldest first");
 
     let worker = {

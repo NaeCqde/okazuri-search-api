@@ -297,7 +297,7 @@ impl Crawler {
 
     /// The pages read again after the list was read, before it is marked as read: makes the plan if there is none, then reads the spans of it that are not done. An error
     /// (the walk starts again later and goes on with the plan) when a span could not be read and has tries left.
-    pub(super) async fn gap_pass(&self, index: usize, source: &Source, hub: &Arc<Hub>, lookahead: usize) -> std::result::Result<(), String> {
+    pub(super) async fn gap_pass(&self, index: usize, source: &Source, hub: &Arc<Hub>) -> std::result::Result<(), String> {
         let name = self.engine.site(index).def.name;
         let store = self.engine.store();
         let mut plan = store.gap_plan(name).await.map_err(|e| e.to_string())?;
@@ -317,7 +317,8 @@ impl Crawler {
         let mut failure: Option<String> = None;
 
         loop {
-            while tasks.len() < lookahead.max(1) {
+            // as many spans out at a time as the workers answering the hub now, two each
+            while tasks.len() < hub.alive().max(1) * 2 {
                 let Some(row) = waiting.pop_front() else { break };
                 let (lo, hi) = (row.lo as u64, row.hi as u64);
                 let mut jobs = Vec::new();
@@ -435,7 +436,7 @@ impl Crawler {
         let name = self.engine.site(index).def.name;
 
         match &self.hub {
-            Some((hub, _)) => match hub.submit(name, Job::Probe { paths, spacing_ms: 0 }).await? {
+            Some(hub) => match hub.submit(name, Job::Probe { paths, spacing_ms: 0 }).await? {
                 Done::Probe(results) => Ok(Self::conclusive(results)),
                 _ => Err("a worker answered with something that is not a probe".to_string()),
             },
