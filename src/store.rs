@@ -554,16 +554,21 @@ impl SearchStore {
         Ok(boosted)
     }
 
-    /// Reads the tags and makes the keys the boosts are looked up by (`with_tag_boosts`).
+    /// Reads the tags and makes the keys the boosts are looked up by (`with_tag_boosts`), and says how long the table and the keys took.
     async fn read_tag_keys(reader: DatabaseConnection) -> Result<TagKeys> {
+        let started = Instant::now();
         let rows = reader.query_all(Statement::from_string(reader.get_database_backend(), "SELECT id, kind, romaji, weight FROM tags")).await?;
+        // the columns are read by their place: a name is looked up in the row for each of the four, and the table is a quarter of a million rows
+        let read = started.elapsed();
         let mut keys: TagKeys = HashMap::with_capacity(rows.len());
 
         for row in rows {
-            let (id, kind, romaji, weight): (i64, i64, String, f64) = (row.try_get("", "id")?, row.try_get("", "kind")?, row.try_get("", "romaji")?, row.try_get("", "weight")?);
+            let (id, kind, romaji, weight): (i64, i64, String, f64) = (row.try_get_by_index(0)?, row.try_get_by_index(1)?, row.try_get_by_index(2)?, row.try_get_by_index(3)?);
 
             keys.entry(title_key(&romaji)).or_default().push((id as u64, kind as u8, weight));
         }
+
+        log::info!("the tags are read: the table in {} ms, the keys in {} ms", read.as_millis(), started.elapsed().saturating_sub(read).as_millis());
 
         Ok(keys)
     }
