@@ -201,14 +201,20 @@ pub struct SearchStore {
     sync: tokio::sync::Mutex<()>,
     /// The romaji of the tags (`tags.romaji`) by id, kept in memory: the tags are some tens of thousands, and every search reads them.
     tag_romaji: std::sync::Mutex<HashMap<i64, String>>,
-    /// The tags by their key (what a query piece is compared with), with the boost of each in thousandths, and when they were read.
-    tag_keys: std::sync::Mutex<Option<(Instant, HashMap<String, Vec<(u64, u32)>>)>>,
+    /// The tags by their key (what a query piece is compared with), with the kind and the weight of each, and when they were read. A search copies the
+    /// `Arc` and goes on with it, so the copy is swapped for a new one when the table is read again and no search waits for that read.
+    tag_keys: Arc<std::sync::Mutex<Option<(Instant, Arc<TagKeys>)>>>,
+    /// A task is reading the tags again (`read_tags_again`): no second one goes while it does.
+    tag_keys_reading: Arc<std::sync::atomic::AtomicBool>,
     /// The boost of a match by the kind of the tag (`[search] tag_boost`).
     kind_boost: std::sync::Mutex<[f64; 4]>,
     /// The text index is kept (false when the environment says `OKAZURI_TEXT_INDEX=off`: a machine that only crawls does not answer searches, so it neither fills
     /// the index at start nor takes in the queue; the works are exported to the server that answers).
     index_on: bool,
 }
+
+/// The tags by their key (what a query piece is compared with): the kind and the weight of each tag, the boost of the kind being taken at the search.
+type TagKeys = HashMap<String, Vec<(u64, u8, f64)>>;
 
 /// How long the tags kept in memory for the boosts are used before they are read again.
 const TAG_KEYS_FOR: Duration = Duration::from_secs(60);
@@ -283,7 +289,7 @@ impl SearchStore {
         };
 
         let text_kept = text.is_some();
-        let store = Self { db, reader, max_candidates: std::sync::atomic::AtomicU64::new(MAX_CANDIDATES), text, sync: tokio::sync::Mutex::new(()), tag_romaji: Default::default(), tag_keys: Default::default(), kind_boost: std::sync::Mutex::new(KIND_BOOST), index_on: text_kept };
+        let store = Self { db, reader, max_candidates: std::sync::atomic::AtomicU64::new(MAX_CANDIDATES), text, sync: tokio::sync::Mutex::new(()), tag_romaji: Default::default(), tag_keys: Default::default(), tag_keys_reading: Default::default(), kind_boost: std::sync::Mutex::new(KIND_BOOST), index_on: text_kept };
         store.fill_text_index(dir.as_deref()).await?;
 
         Ok(store)
@@ -502,26 +508,35 @@ impl SearchStore {
     }
 
     /// The matcher with the tags it names (`Matcher::tag_boosts`): the tags whose key is a piece of the query, or some pieces next to each other.
-    /// The tags are read from the table and kept in memory for a minute (a weight that is changed counts after that).
+    /// The tags are kept in memory for a minute and read again in a task of its own (`read_tags_again`): a search goes on with the copy it has, even
+    /// the one that finds it stale, so no search waits for the table.
     async fn with_tag_boosts(&self, matcher: &crate::query::Matcher) -> Result<crate::query::Matcher> {
-        let stale = self.tag_keys.lock().map_err(|_| "the tags are poisoned")?.as_ref().is_none_or(|(at, _)| at.elapsed() > TAG_KEYS_FOR);
+        let (keys, stale) = match self.tag_keys.lock().map_err(|_| "the tags are poisoned")?.as_ref() {
+            Some((at, keys)) => (Some(keys.clone()), at.elapsed() > TAG_KEYS_FOR),
+            None => (None, true),
+        };
 
-        if stale {
-            let rows = self.reader.query_all(Statement::from_string(self.reader.get_database_backend(), "SELECT id, kind, romaji, weight FROM tags")).await?;
-            let mut keys: HashMap<String, Vec<(u64, u32)>> = HashMap::new();
-            let kind_boost = *self.kind_boost.lock().map_err(|_| "the boosts are poisoned")?;
-
-            for row in rows {
-                let (id, kind, romaji, weight): (i64, i64, String, f64) = (row.try_get("", "id")?, row.try_get("", "kind")?, row.try_get("", "romaji")?, row.try_get("", "weight")?);
-                let milli = (kind_boost.get(kind as usize).copied().unwrap_or(1.0) * weight * 1000.0).round().max(0.0) as u32;
-
-                keys.entry(title_key(&romaji)).or_default().push((id as u64, milli));
+        let keys = match keys {
+            // the copy in memory is fresh enough
+            Some(keys) if !stale => keys,
+            // the tags are read in a task of its own while this search goes on with the copy it has
+            Some(keys) => {
+                self.read_tags_again();
+                keys
             }
-            *self.tag_keys.lock().map_err(|_| "the tags are poisoned")? = Some((Instant::now(), keys));
-        }
+            // the first search reads them itself: there is nothing to go on with
+            None => {
+                self.read_tags_now().await?;
+                let guard = self.tag_keys.lock().map_err(|_| "the tags are poisoned")?;
 
-        let guard = self.tag_keys.lock().map_err(|_| "the tags are poisoned")?;
-        let Some((_, keys)) = guard.as_ref() else { return Ok(matcher.clone()) };
+                match guard.as_ref() {
+                    Some((_, keys)) => keys.clone(),
+                    None => return Ok(matcher.clone()),
+                }
+            }
+        };
+        // the boost of the kind is taken now, so a change of `[search] tag_boost` counts at once
+        let kind_boost = *self.kind_boost.lock().map_err(|_| "the boosts are poisoned")?;
         let pieces: Vec<&String> = matcher.long.iter().chain(&matcher.short).collect();
         let mut boosted = matcher.clone();
 
@@ -529,13 +544,61 @@ impl SearchStore {
             for window in pieces.windows(length) {
                 let joined: String = window.iter().map(|piece| piece.as_str()).collect();
 
-                if let Some(found) = keys.get(&joined) {
-                    boosted.tag_boosts.extend(found.iter().copied());
+                for &(id, kind, weight) in keys.get(&joined).into_iter().flatten() {
+                    let milli = (kind_boost.get(kind as usize).copied().unwrap_or(1.0) * weight * 1000.0).round().max(0.0) as u32;
+                    boosted.tag_boosts.push((id, milli));
                 }
             }
         }
 
         Ok(boosted)
+    }
+
+    /// Reads the tags and makes the keys the boosts are looked up by (`with_tag_boosts`).
+    async fn read_tag_keys(reader: DatabaseConnection) -> Result<TagKeys> {
+        let rows = reader.query_all(Statement::from_string(reader.get_database_backend(), "SELECT id, kind, romaji, weight FROM tags")).await?;
+        let mut keys: TagKeys = HashMap::with_capacity(rows.len());
+
+        for row in rows {
+            let (id, kind, romaji, weight): (i64, i64, String, f64) = (row.try_get("", "id")?, row.try_get("", "kind")?, row.try_get("", "romaji")?, row.try_get("", "weight")?);
+
+            keys.entry(title_key(&romaji)).or_default().push((id as u64, kind as u8, weight));
+        }
+
+        Ok(keys)
+    }
+
+    /// Reads the tags again in a task of its own, unless one already is: the searches keep the copy in memory and take the new one when it is there.
+    fn read_tags_again(&self) {
+        if self.tag_keys_reading.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+
+        let reader = self.reader.clone();
+        let tag_keys = self.tag_keys.clone();
+        let reading = self.tag_keys_reading.clone();
+
+        tokio::spawn(async move {
+            let started = Instant::now();
+            match Self::read_tag_keys(reader).await {
+                Ok(keys) => {
+                    log::info!("the tags are read again: {} keys in {} ms", keys.len(), started.elapsed().as_millis());
+                    if let Ok(mut guard) = tag_keys.lock() {
+                        *guard = Some((Instant::now(), Arc::new(keys)));
+                    }
+                }
+                Err(e) => log::warn!("the tags are not read again: {e}"),
+            }
+            reading.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    /// Reads the tags on this task and keeps them: the first search does it (there is nothing to go on with), and so do the tests.
+    async fn read_tags_now(&self) -> Result<()> {
+        let keys = Self::read_tag_keys(self.reader.clone()).await?;
+        *self.tag_keys.lock().map_err(|_| "the tags are poisoned")? = Some((Instant::now(), Arc::new(keys)));
+
+        Ok(())
     }
 
     /// The romaji of the tags with these ids, in the order of the ids: from memory, and the ones that are not there are read from the table.
@@ -2269,7 +2332,6 @@ impl SearchStore {
             now[place] = *boost;
         }
         *self.kind_boost.lock().map_err(|_| "the boosts are poisoned")? = now;
-        *self.tag_keys.lock().map_err(|_| "the tags are poisoned")? = None;
 
         Ok(())
     }
@@ -3299,7 +3361,7 @@ mod tests {
 
         // the weight of a tag can be changed: the plain tag now counts ten times as much (the memory of the tags is read again after a minute)
         store.db.execute_unprepared("UPDATE tags SET weight = 10 WHERE kind = 0").await.unwrap();
-        *store.tag_keys.lock().unwrap() = None;
+        store.read_tags_now().await.unwrap();
         assert_eq!(paths(&store, &matcher).await, ["/g/1/", "/g/2/", "/g/3/"]);
     }
 
