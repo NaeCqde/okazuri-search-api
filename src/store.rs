@@ -571,6 +571,11 @@ impl SearchStore {
         Ok(boosted)
     }
 
+    /// Reads every row of the tags (see `read_tag_keys`).
+    async fn read_tags_keys_whole(reader: DatabaseConnection, tag_keys: Arc<std::sync::RwLock<Option<TagTable>>>) -> Result<()> {
+        Self::read_tag_keys(reader, tag_keys, TagRead::Whole).await
+    }
+
     /// Reads the tags (`TagRead`) and keeps them, and says on the log what it read and how long it took.
     async fn read_tag_keys(reader: DatabaseConnection, tag_keys: Arc<std::sync::RwLock<Option<TagTable>>>, what: TagRead) -> Result<()> {
         let started = Instant::now();
@@ -625,6 +630,12 @@ impl SearchStore {
         }
 
         Ok(())
+    }
+
+    /// Reads the whole table of the tags now: the server does this at start, so that its first search does not wait for it (the read takes seconds on a
+    /// cold cache).
+    pub async fn read_tags_now(&self) -> Result<()> {
+        Self::read_tags_keys_whole(self.reader.clone(), self.tag_keys.clone()).await
     }
 
     /// Reads the tags in a task of its own, unless one already is: the searches go on with the ones in memory meanwhile.

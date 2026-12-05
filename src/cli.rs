@@ -531,6 +531,8 @@ fn load_romanizer(config: &Config) -> Result<Arc<Romanizer>> {
 /// The engine. It turns every query into romaji, so it needs the romaji conversion.
 async fn open_engine(config: &Config, romanizer: Arc<Romanizer>) -> Result<Arc<Engine>> {
     let store = SearchStore::open(&config.search.db_path).await?;
+    // the tags are read here, not with the first search: the table takes seconds to read on a cold cache
+    store.read_tags_now().await?;
     store.set_max_candidates(config.search.max_candidates);
     store.set_kind_boost(&config.search.tag_boost)?;
 
