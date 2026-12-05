@@ -1,9 +1,16 @@
 name: ci
 
-# Every job runs on every push and pull request: the tests on Windows, macOS and Linux, the build and the archive for every
-# platform (the arm ones and the static musl build too), and the release. A version tag (`git tag v0.1.0 && git push --tags`),
-# or a run started by hand from the Actions tab with a tag name, makes the release of that tag. Any other push updates the
-# pre-release `latest` (its tag moves to the pushed commit). A pull request does not publish anything.
+# The tests on Windows, macOS and Linux, the build and the archive for every platform (the arm ones and the static musl
+# build too) and the release run on a push to main (the merge of a pull request), on a version tag (`git tag v0.1.0 &&
+# git push --tags`, or a run started by hand from the Actions tab with a tag name), and on a pull request. Only main and a
+# version tag publish: a push to main updates the pre-release `latest` (its tag moves to the pushed commit), a version tag
+# makes the release of that tag, and a pull request publishes nothing.
+#
+# A push to any other branch builds nothing: a pull request has already built it, and a branch is not a place a release may
+# come from. This used to be `branches: ["**"]`, and a workflow is taken from the commit that is pushed, so the stale copy
+# of this file on an old branch published `latest` from that old commit whenever the branch was pushed; gh-updater then put
+# that old build on the production server (2026-12-05: an 11-19 build, without `/api/v1` and with the `title_key` column
+# that the database no longer has, replaced the search of okazuri.nae.quest for two hours).
 on:
     push:
         paths-ignore:
@@ -18,7 +25,7 @@ on:
             - ".github/dependabot.yml"
             - ".github/workflows/security.yml"
             - "**/.DS_Store"
-        branches: ["**"]
+        branches: ["main"]
         tags:
             - "v*"
     pull_request:
