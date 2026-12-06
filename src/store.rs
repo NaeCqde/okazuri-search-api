@@ -243,8 +243,9 @@ const TAG_KEYS_FOR: Duration = Duration::from_secs(60);
 /// when a tag is made, so this is the guard for such a change).
 const TAG_TABLE_FOR: Duration = Duration::from_secs(3600);
 
-/// How much a match of a tag adds to the score, by kind (`TagKind`: a tag, an author, a circle, a weak tag), before the weight of the tag.
-pub const KIND_BOOST: [f64; 4] = [1.0, 6.0, 4.0, 0.25];
+/// How much a match of a tag adds to the score, by kind (`TagKind`: a tag, an author, a circle, a weak tag), before the weight of the tag. An author and a
+/// circle are what a reader remembers a work by, so the name of one in a query counts much more than a plain tag.
+pub const KIND_BOOST: [f64; 4] = [1.0, 12.0, 8.0, 0.25];
 
 /// The directory of the text index of the titles: `<the name of the database file>.index`, beside the database file (`[search] db_path`).
 pub fn index_dir(path: &Path) -> std::path::PathBuf {
@@ -3414,8 +3415,9 @@ mod tests {
         }
         assert_eq!(paths(&store, &matcher).await, ["/g/2/", "/g/1/", "/g/3/"], "the author, the tag, the weak tag");
 
-        // the weight of a tag can be changed: the plain tag now counts ten times as much (the memory of the tags is read again after a minute)
-        store.db.execute_unprepared("UPDATE tags SET weight = 10 WHERE kind = 0").await.unwrap();
+        // the weight of a tag can be changed: the plain tag now counts twenty times as much, over the twelve of an author (a tag's weight is read from the
+        // table again when it is read again)
+        store.db.execute_unprepared("UPDATE tags SET weight = 20 WHERE kind = 0").await.unwrap();
         SearchStore::read_tag_keys(store.reader.clone(), store.tag_keys.clone(), TagRead::Whole).await.unwrap();
         assert_eq!(paths(&store, &matcher).await, ["/g/1/", "/g/2/", "/g/3/"]);
     }
