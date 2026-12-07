@@ -130,6 +130,9 @@ struct IndexedRow {
     title: String,
     title_romaji: String,
     language: Option<String>,
+    /// The tags of the work (`works.tags`: ` 12 45 `, the ids in the `tags` table): a search for the title of a work reads them to find the works
+    /// that share them (`related_found`).
+    tags: Option<String>,
     /// The romaji of its tags and of its uploader, with a space between.
     extra: String,
 }
@@ -211,6 +214,9 @@ pub struct SearchStore {
     /// The numbers of the score (`[search.score]`): the text index answers with them, and the tags are looked up under the joined words they make. The
     /// default is the score that the program had before the keys (`Score::default`), and the one a store without a text index answers with.
     score: std::sync::Mutex<crate::textindex::Score>,
+    /// The settings of the works that share the tags of the work a query names (`[search.related]`): the share a work must have, and how many the tag
+    /// search reads. `set_related` puts the numbers of the config in it, so a search does not pass them on (`related_found`).
+    related: std::sync::Mutex<crate::config::RelatedConfig>,
     /// The text index is kept (false when the environment says `OKAZURI_TEXT_INDEX=off`: a machine that only crawls does not answer searches, so it neither fills
     /// the index at start nor takes in the queue; the works are exported to the server that answers).
     index_on: bool,
@@ -317,7 +323,7 @@ impl SearchStore {
         };
 
         let text_kept = text.is_some();
-        let store = Self { db, reader, max_candidates: std::sync::atomic::AtomicU64::new(MAX_CANDIDATES), text, sync: tokio::sync::Mutex::new(()), tag_romaji: Default::default(), tag_keys: Default::default(), tag_keys_reading: Default::default(), kind_boost: std::sync::Mutex::new(KIND_BOOST), score: std::sync::Mutex::new(crate::textindex::Score::default()), index_on: text_kept };
+        let store = Self { db, reader, max_candidates: std::sync::atomic::AtomicU64::new(MAX_CANDIDATES), text, sync: tokio::sync::Mutex::new(()), tag_romaji: Default::default(), tag_keys: Default::default(), tag_keys_reading: Default::default(), kind_boost: std::sync::Mutex::new(KIND_BOOST), score: std::sync::Mutex::new(crate::textindex::Score::default()), related: std::sync::Mutex::new(crate::config::RelatedConfig::default()), index_on: text_kept };
         store.fill_text_index(dir.as_deref()).await?;
 
         Ok(store)
@@ -2276,7 +2282,7 @@ impl SearchStore {
         Ok(raw
             .into_iter()
             .zip(extras)
-            .map(|(row, extra)| IndexedRow { r: row.r, website: row.website, path: row.path, title: row.title, title_romaji: row.title_romaji, language: row.language, extra })
+            .map(|(row, extra)| IndexedRow { r: row.r, website: row.website, path: row.path, title: row.title, title_romaji: row.title_romaji, language: row.language, tags: row.tags, extra })
             .collect())
     }
 
@@ -2372,6 +2378,80 @@ impl SearchStore {
         }
     }
 
+    /// The ids of the tags of a saved work (`works.tags`), which a search for its title reads to find the works that share them (`related_found`):
+    /// none when the work is not saved any more, or the site showed no tag for it.
+    pub async fn tags_of(&self, website: &str, path: &str) -> Result<Vec<i64>> {
+        let found = work::Entity::find().filter(work::Column::Website.eq(website)).filter(work::Column::Path.eq(path)).one(&self.reader).await?;
+
+        Ok(found.and_then(|work| work.tags).map_or_else(Vec::new, |tags| tag_ids_of(&tags).collect()))
+    }
+
+    /// The works that have almost all the tags of the work a search asked for, the ones that have the most of their weight first: (site, work). The tags
+    /// are the ids of `target_tags`; the share of a work is the weight of the tags of the target that it has over the weight of all of them, and only the
+    /// works whose share reaches `[search.related] percent` come back. Nothing is written to the index: the works are found by the tags they already
+    /// have in it (a `Matcher` with no piece and only tag boosts is a "has any of these tags" query, scored by the sum of their boosts).
+    pub async fn related_found(&self, target_tags: &[i64], limit: usize) -> Result<Vec<(String, Candidate)>> {
+        let percent = {
+            let related = self.related.lock().map_err(|_| "the related works are poisoned")?;
+
+            f64::from(related.percent.min(100))
+        };
+        let limit = limit.max(1);
+
+        // a process that crawls and does not answer searches has no text index: it has no related works either (no error for it)
+        if target_tags.is_empty() || !self.index_on {
+            return Ok(Vec::new());
+        }
+
+        let kind_boost = *self.kind_boost.lock().map_err(|_| "the boosts are poisoned")?;
+        // only the tags of the target work are read: the table has hundreds of thousands of rows
+        let statement = Statement::from_sql_and_values(
+            self.reader.get_database_backend(),
+            format!("SELECT id, kind, weight FROM tags WHERE id IN ({})", vec!["?"; target_tags.len()].join(", ")),
+            target_tags.iter().map(|id| (*id).into()).collect::<Vec<sea_orm::Value>>(),
+        );
+        let mut boosts: Vec<(u64, u32)> = Vec::with_capacity(target_tags.len());
+        let mut total = 0.0_f64;
+
+        for row in self.reader.query_all(statement).await? {
+            let id: i64 = row.try_get("", "id")?;
+            let kind: i64 = row.try_get("", "kind")?;
+            let weight: f64 = row.try_get("", "weight")?;
+            // the boost of the kind is taken now, as `with_tag_boosts` does, so a change of `[search] tag_boost` counts at once
+            let milli = (kind_boost.get(kind as usize).copied().unwrap_or(1.0) * weight * 1000.0).round().max(0.0) as u32;
+            total += f64::from(milli);
+            boosts.push((id as u64, milli));
+        }
+
+        // a tag whose weight is 0 adds nothing to a work: it is no part of the share it must have either
+        if boosts.is_empty() || total <= 0.0 {
+            return Ok(Vec::new());
+        }
+
+        let matcher = crate::query::Matcher { long: Vec::new(), short: Vec::new(), alts: Default::default(), tag_boosts: boosts.clone() };
+        self.sync_index().await?;
+        // more than `limit` are read, because the works that share too few of the tags are dropped below
+        let rowids = self.text()?.best(&[(&matcher, 1.0)], 0, limit * 4)?;
+        let mut found: Vec<(f64, i64, IndexedRow)> = Vec::new();
+
+        for row in self.load(&rowids).await? {
+            let Some(tags) = &row.tags else { continue };
+            let shared: f64 = tag_ids_of(tags).filter_map(|id| boosts.iter().find(|(tag, _)| *tag == id as u64).map(|(_, milli)| f64::from(*milli))).sum();
+
+            if shared * 100.0 >= percent * total {
+                found.push((shared / total, row.r, row));
+            }
+        }
+
+        found.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+
+        Ok(found
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, row)| (row.website, Candidate { site: 0, path: row.path, title: row.title, title_key: outside_key(&row.title_romaji), title_romaji: row.title_romaji, language: row.language }))
+            .collect())
+    }
+
     /// The works whose title key has every one of `parts` in it (all works for none), the last added first, at most `max_candidates`. This only
     /// narrows the rows; the caller still matches every word of its query. Nothing is kept: every call reads the database.
     pub async fn candidates(&self, parts: &[&str]) -> Result<Arc<Candidates>> {
@@ -2406,6 +2486,14 @@ impl SearchStore {
             text.set_score(score);
         }
         *self.score.lock().map_err(|_| "the score is poisoned")? = score;
+
+        Ok(())
+    }
+
+    /// Sets the settings of the related works (`[search.related]`): whether a search for the title of a saved work puts the works that share its tags
+    /// high, the share of the weight of its tags a work must have, and how many the tag search reads. A store that is not told answers with the defaults.
+    pub fn set_related(&self, related: crate::config::RelatedConfig) -> Result<()> {
+        *self.related.lock().map_err(|_| "the related works are poisoned")? = related;
 
         Ok(())
     }
@@ -3726,5 +3814,84 @@ mod tests {
         store.mark_crawled("A", 10).await.unwrap();
         assert_eq!(store.rewalk("A", 11).await.unwrap(), (3, 0));
         assert!(!store.crawl_done().await.unwrap().iter().any(|name| name == "A"));
+    }
+
+    /// A work with the tags its list page showed (`works.tags`): the works related to it are found by them.
+    fn tagged(path: &str, title: &str, tags: &[&str]) -> NewWork {
+        use crate::sites::{Extra, Tag, TagKind};
+
+        let mut work = link(path, title);
+        work.extra = Extra { tags: tags.iter().map(|tag| Tag::new(*tag, TagKind::Tag)).collect(), romaji: tags.iter().map(|tag| tag.to_string()).collect(), ..Default::default() };
+
+        work
+    }
+
+    #[tokio::test]
+    async fn the_works_that_have_almost_all_the_tags_of_a_work_come_back_by_their_share() {
+        let store = SearchStore::in_memory().await.unwrap();
+
+        store
+            .save(
+                "q",
+                "A",
+                1,
+                &Ok(vec![
+                    tagged("/g/full/", "Full", &["alpha", "beta", "gamma", "delta", "epsilon"]),
+                    tagged("/g/most/", "Most", &["alpha", "beta", "gamma", "delta"]),
+                    tagged("/g/few/", "Few", &["alpha", "beta", "gamma"]),
+                    tagged("/g/other/", "Other", &["x", "y"]),
+                ]),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // alpha counts four times as much as the other tags: all five are 100% of the weight, four of them are 87.5%
+        store.db.execute_unprepared("UPDATE tags SET weight = 4.0 WHERE name = 'alpha'").await.unwrap();
+        // the tags of a work, the way a search for its title reads them
+        let ids = store.tags_of("A", "/g/full/").await.unwrap();
+        assert_eq!(ids.len(), 5);
+
+        let found: Vec<String> = store.related_found(&ids, 10).await.unwrap().into_iter().map(|(_, work)| work.title).collect();
+        assert_eq!(found, ["Full", "Most"], "80% of the weight: four of five tags; three of five is 75%, and it is dropped");
+
+        // a related work is what a search gives: its site by name, its path and its title key
+        let (website, work) = store.related_found(&ids, 1).await.unwrap().pop().unwrap();
+        assert_eq!((website.as_str(), work.path.as_str(), work.title_key.as_str()), ("A", "/g/full/", "full"));
+
+        // a work without tags has none, and there are no related works of a target without tags or with a tag that is not in the table
+        assert!(store.tags_of("A", "/g/other/").await.unwrap().len() == 2);
+        assert!(store.tags_of("A", "/g/none/").await.unwrap().is_empty());
+        assert!(store.related_found(&[], 10).await.unwrap().is_empty());
+        assert!(store.related_found(&[9_999], 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tag_with_no_weight_is_in_neither_part_of_the_share() {
+        let store = SearchStore::in_memory().await.unwrap();
+
+        store
+            .save(
+                "q",
+                "A",
+                1,
+                &Ok(vec![
+                    tagged("/g/both/", "Both", &["alpha", "beta"]),
+                    tagged("/g/one/", "One", &["alpha"]),
+                    tagged("/g/third/", "Third", &["gamma"]),
+                ]),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // the weight of a tag is read when the related works are looked for (the index keeps only the ids), so the table is enough
+        store.db.execute_unprepared("UPDATE tags SET weight = 0 WHERE name = 'gamma'").await.unwrap();
+        store.set_related(crate::config::RelatedConfig { enabled: true, percent: 70, most: 100 }).unwrap();
+
+        // two of three tags is all the weight there is: with the tag of no weight in the share too it would be 67% and dropped
+        let ids = store.tags_of("A", "/g/both/").await.unwrap();
+        let found: Vec<String> = store.related_found(&ids, 10).await.unwrap().into_iter().map(|(_, work)| work.title).collect();
+        assert_eq!(found, ["Both"], "the tag of no weight counts in neither the share a work has nor the whole of it");
     }
 }

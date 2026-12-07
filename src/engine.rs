@@ -1052,6 +1052,13 @@ impl Engine {
         };
         laps.lap("found");
 
+        // the works that have almost all the tags of the work the query names come after the works of that title (`[search.related]`): only the plain
+        // indexed answer of the first page has them (a query that is one of the titles of the plan is answered on top of it, and that order decides)
+        let (candidates, items) = match (self.config.related.enabled, indexed, after.is_none()) {
+            (true, true, true) => self.related_items(request, &terms, &fetched, candidates, items).await?,
+            _ => (candidates, items),
+        };
+
         let reports = self.reports(&plan, &fetched.asked, request.live != Live::Off, exclude, request.exclude).await?;
         laps.lap("site reports");
         text_log!(info, "timing of the search of {:?} ({rows} candidates): {laps}", request.query; "timing of the search of a query ({rows} candidates): {laps}");
@@ -1194,6 +1201,66 @@ impl Engine {
         let rows = works.len();
 
         Ok((Arc::new(Candidates { works, websites }), items, true, rows))
+    }
+
+    /// The works that have almost all the tags of the work the query names (`[search.related]`): they come right after the works whose title is the
+    /// query, and take places of the answer rather than adding to it (the page keeps its size, and whether the answer goes on is told as before).
+    /// None is put in when the query is not the title of a saved work (a title that only starts with it, or has it in the middle, is not the work that
+    /// was asked for), or that work has no tags.
+    async fn related_items(
+        &self,
+        request: &Request<'_>,
+        terms: &Terms,
+        fetched: &Fetched,
+        candidates: Arc<Candidates>,
+        mut items: Vec<Item>,
+    ) -> Result<(Arc<Candidates>, Vec<Item>)> {
+        // the title that is the query itself: the words of the query folded the way a title is (`title_key`), so `rashou mon` and `Rashou Mon` are the
+        // same title, and the words next to each other that are letters of one word do not count
+        let query = terms.keys().concat();
+        let Some(target) = candidates.works.iter().find(|work| crate::query::title_key(&work.title_romaji) == query) else {
+            return Ok((candidates, items));
+        };
+        let tags = self.store.tags_of(&candidates.websites[target.site as usize], &target.path).await?;
+
+        if tags.is_empty() {
+            return Ok((candidates, items));
+        }
+
+        let found = self.store.related_found(&tags, self.config.related.most).await?;
+        let mut works = candidates.works.clone();
+        let mut websites = candidates.websites.clone();
+        // the address of every work of the answer: a related work that is there already keeps its place
+        let mut known: HashSet<(u16, String)> = works.iter().map(|work| (work.site, work.path.clone())).collect();
+        let mut related: Vec<Item> = Vec::new();
+
+        for (name, mut work) in found {
+            let Some(site) = self.site_named(&name) else { continue };
+            let place = match websites.iter().position(|known| *known == name) {
+                Some(place) => place,
+                None => {
+                    websites.push(name.clone());
+                    websites.len() - 1
+                }
+            };
+            work.site = place as u16;
+
+            if !known.insert((work.site, work.path.clone())) {
+                continue;
+            }
+            let is_new = !fetched.new.is_empty() && fetched.new.contains(&(name, work.path.clone()));
+
+            related.push(Item { set: 0, index: works.len() as u32, site: site as u16, is_new });
+            works.push(work);
+        }
+
+        // the works whose title is the query stay first, the related works follow them, and everything else after them
+        let after_the_title = items.iter().rposition(|item| terms.answer_tier(&candidates.works[item.index as usize].title_romaji) == 0).map_or(0, |place| place + 1);
+        items.splice(after_the_title..after_the_title, related);
+        // the page keeps its size and its one work more (the answer goes on when there is one): the related works take places of the rest
+        items.truncate(request.limit.max(1) + 1);
+
+        Ok((Arc::new(Candidates { works, websites }), items))
     }
 
     /// Whether Hitomi.La is one of the sites and its whole list is not saved yet (its crawl has not reached the end): its search and its
