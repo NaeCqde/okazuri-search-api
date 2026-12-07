@@ -18,7 +18,7 @@ use tantivy::directory::MmapDirectory;
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED};
 use tantivy::tokenizer::{LowerCaser, NgramTokenizer, SimpleTokenizer, TextAnalyzer, WhitespaceTokenizer};
-use tantivy::{doc, DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, SegmentReader, Term};
+use tantivy::{doc, DocId, Index, IndexReader, IndexWriter, ReloadPolicy, SegmentReader, Term};
 
 use crate::query::Matcher;
 use crate::utils::Result;
@@ -28,16 +28,35 @@ const WRITER_MEMORY: usize = 300_000_000;
 
 /// The threads that index: one buffer of memory for each, and a thread with a small buffer makes thousands of tiny segments (and merges them again).
 const WRITER_THREADS: usize = 2;
-/// The prefixes of a word that `starts` has: from this many letters to the next constant.
+/// The prefixes of a word that `starts` has: from this many letters to the next constant. They are the layout of the index and not a key of
+/// `[search.score]`: the `starts` field of every work is written with them, so changing them would need the whole index written again (a reindex), not
+/// just another way to answer.
 const START_MIN: usize = 3;
 const START_MAX: usize = 6;
-/// What the score of a piece that starts a word of the title, and of an author that is the query, is multiplied by.
-const START_BOOST: f32 = 2.0;
-const AUTHOR_BOOST: f32 = 8.0;
-/// What the score of the spelling of the query is multiplied by, against the other spellings of the same word.
-const OWN_SPELLING_BOOST: f32 = 1.5;
-/// The most words of a query that are joined as one word of a title (`rashou mon` is `rashoumon`).
+/// The most words of a query that are joined as one word of a title (`rashou mon` is `rashoumon`): the default of `[search.score] most_joined`.
 pub const MOST_JOINED: usize = 4;
+
+/// The numbers of the score of a query (`[search.score]` in `config.rs`): what the index multiplies the parts of the query by, and how many of them are
+/// joined into one word. The defaults are the numbers the program had as constants, so a search is the same as before when no key is set.
+#[derive(Clone, Copy)]
+pub struct Score {
+    /// What a piece that starts a word of the title is multiplied by.
+    pub starts: f32,
+    /// What the pieces next to each other that make one word of the title are multiplied by (the program had `starts` and twice it).
+    pub joined: f32,
+    /// What the author that has every long piece of the query is multiplied by.
+    pub author: f32,
+    /// What the spelling of the query is multiplied by, against the other spellings of the same word.
+    pub own_spelling: f32,
+    /// The most pieces of a query that are joined into one word of a title (1 or less: none is joined).
+    pub most_joined: usize,
+}
+
+impl Default for Score {
+    fn default() -> Self {
+        Self { starts: 2.0, joined: 4.0, author: 8.0, own_spelling: 1.5, most_joined: MOST_JOINED }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Fields {
@@ -54,6 +73,8 @@ pub struct TextIndex {
     reader: IndexReader,
     writer: Mutex<IndexWriter>,
     fields: Fields,
+    /// The numbers of the score (`[search.score]`): another answer of the same index, so a change counts for the next search and nothing is written.
+    score: std::sync::RwLock<Score>,
 }
 
 /// What a work is indexed by.
@@ -152,7 +173,7 @@ impl TextIndex {
         let writer = index.writer_with_num_threads(WRITER_THREADS, WRITER_MEMORY)?;
         let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?;
 
-        Ok(Self { index, reader, writer: Mutex::new(writer), fields })
+        Ok(Self { index, reader, writer: Mutex::new(writer), fields, score: std::sync::RwLock::new(Score::default()) })
     }
 
     /// How many works are in the index.
@@ -168,6 +189,20 @@ impl TextIndex {
         self.reader.reload()?;
 
         Ok(())
+    }
+
+    /// Sets the numbers of the score (`[search.score]`). The index is not written: only the answers change, and a search that is running keeps the numbers
+    /// it read.
+    pub fn set_score(&self, score: Score) {
+        // a lock that is poisoned keeps the numbers it had: the next search answers as before instead of not at all
+        if let Ok(mut now) = self.score.write() {
+            *now = score;
+        }
+    }
+
+    /// The numbers of the score the index answers with.
+    pub fn score(&self) -> Score {
+        self.score.read().map(|score| *score).unwrap_or_default()
     }
 
     fn document(&self, doc: &Doc) -> tantivy::TantivyDocument {
@@ -260,7 +295,7 @@ impl TextIndex {
         }
 
         // the spelling of the query scores higher than its other spellings
-        let mut any: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Should, Box::new(BoostQuery::new(one(piece)?, OWN_SPELLING_BOOST)))];
+        let mut any: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Should, Box::new(BoostQuery::new(one(piece)?, self.score().own_spelling)))];
         for alt in alts {
             any.push((Occur::Should, one(alt)?));
         }
@@ -274,6 +309,7 @@ impl TextIndex {
         let alts = |piece: &String| matcher.alts.get(piece).cloned().unwrap_or_default();
         let mut must: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         let mut boost: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        let score = self.score();
 
         for piece in &matcher.long {
             must.push((Occur::Must, self.piece(self.fields.key, piece, &alts(piece))?));
@@ -287,17 +323,17 @@ impl TextIndex {
             let start: String = piece.chars().take(START_MAX).collect();
 
             if start.chars().count() >= START_MIN {
-                boost.push((Occur::Should, Box::new(BoostQuery::new(Box::new(TermQuery::new(Term::from_field_text(self.fields.starts, &start.to_lowercase()), IndexRecordOption::Basic)), START_BOOST))));
+                boost.push((Occur::Should, Box::new(BoostQuery::new(Box::new(TermQuery::new(Term::from_field_text(self.fields.starts, &start.to_lowercase()), IndexRecordOption::Basic)), score.starts))));
             }
         }
 
-        // the pieces next to each other that make one word of the title (`rashou mon` is `Rashoumon`)
+        // the pieces next to each other that make one word of the title (`rashou mon` is `Rashoumon`); `most_joined` under 2 joins none
         let pieces: Vec<&String> = matcher.long.iter().chain(matcher.short.iter()).collect();
-        for length in 2..=MOST_JOINED.min(pieces.len()) {
+        for length in 2..=score.most_joined.max(1).min(pieces.len()) {
             for window in pieces.windows(length) {
                 let joined: String = window.iter().map(|piece| piece.as_str()).collect::<String>().chars().take(START_MAX).collect();
 
-                boost.push((Occur::Should, Box::new(BoostQuery::new(Box::new(TermQuery::new(Term::from_field_text(self.fields.starts, &joined.to_lowercase()), IndexRecordOption::Basic)), START_BOOST * 2.0))));
+                boost.push((Occur::Should, Box::new(BoostQuery::new(Box::new(TermQuery::new(Term::from_field_text(self.fields.starts, &joined.to_lowercase()), IndexRecordOption::Basic)), score.joined))));
             }
         }
 
@@ -307,7 +343,7 @@ impl TextIndex {
             for piece in &matcher.long {
                 author.push((Occur::Must, self.piece(self.fields.author, piece, &[])?));
             }
-            boost.push((Occur::Should, Box::new(BoostQuery::new(Box::new(BooleanQuery::new(author)), AUTHOR_BOOST))));
+            boost.push((Occur::Should, Box::new(BoostQuery::new(Box::new(BooleanQuery::new(author)), score.author))));
         }
 
         // the tags that the query names: a match adds the boost of the tag (its weight and its kind)
@@ -341,7 +377,7 @@ impl TextIndex {
         let collector = TopDocs::with_limit(limit.max(1)).and_offset(offset).tweak_score(move |reader: &SegmentReader| {
             let column = reader.fast_fields().u64("rowid").ok();
 
-            move |doc: DocId, score: Score| (score, std::cmp::Reverse(column.as_ref().and_then(|column| column.first(doc)).unwrap_or(u64::MAX)))
+            move |doc: DocId, score: f32| (score, std::cmp::Reverse(column.as_ref().and_then(|column| column.first(doc)).unwrap_or(u64::MAX)))
         });
         let top = searcher.search(&*query, &collector)?;
 
@@ -428,6 +464,20 @@ mod tests {
 
         // the query alone: 2 and 3; with its translation: 3 has both, then the query's, then the translation's
         assert_eq!(index.best(&[(&query, 1.0), (&translation, 0.5)], 0, 10).unwrap(), [3, 2, 1]);
+    }
+
+    #[test]
+    fn most_joined_sets_the_most_pieces_that_are_joined_into_one_word() {
+        let index = index(&[(1, "a", "monster hunter"), (2, "b", "mon ster hunter")]);
+        let pieces = matcher(&["mon", "ster"], &[]);
+
+        // the pieces next to each other make a word of the first title (`monster`), which puts it first
+        assert_eq!(index.best(&[(&pieces, 1.0)], 0, 10).unwrap(), [1, 2]);
+
+        // no piece is joined: the second title has both pieces as words of their own, so it comes first
+        index.set_score(Score { most_joined: 1, ..Score::default() });
+        assert_eq!(index.best(&[(&pieces, 1.0)], 0, 10).unwrap(), [2, 1]);
+        assert_eq!(index.score().most_joined, 1);
     }
 
     #[test]

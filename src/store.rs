@@ -208,6 +208,9 @@ pub struct SearchStore {
     tag_keys_reading: Arc<std::sync::atomic::AtomicBool>,
     /// The boost of a match by the kind of the tag (`[search] tag_boost`).
     kind_boost: std::sync::Mutex<[f64; 4]>,
+    /// The numbers of the score (`[search.score]`): the text index answers with them, and the tags are looked up under the joined words they make. The
+    /// default is the score that the program had before the keys (`Score::default`), and the one a store without a text index answers with.
+    score: std::sync::Mutex<crate::textindex::Score>,
     /// The text index is kept (false when the environment says `OKAZURI_TEXT_INDEX=off`: a machine that only crawls does not answer searches, so it neither fills
     /// the index at start nor takes in the queue; the works are exported to the server that answers).
     index_on: bool,
@@ -314,7 +317,7 @@ impl SearchStore {
         };
 
         let text_kept = text.is_some();
-        let store = Self { db, reader, max_candidates: std::sync::atomic::AtomicU64::new(MAX_CANDIDATES), text, sync: tokio::sync::Mutex::new(()), tag_romaji: Default::default(), tag_keys: Default::default(), tag_keys_reading: Default::default(), kind_boost: std::sync::Mutex::new(KIND_BOOST), index_on: text_kept };
+        let store = Self { db, reader, max_candidates: std::sync::atomic::AtomicU64::new(MAX_CANDIDATES), text, sync: tokio::sync::Mutex::new(()), tag_romaji: Default::default(), tag_keys: Default::default(), tag_keys_reading: Default::default(), kind_boost: std::sync::Mutex::new(KIND_BOOST), score: std::sync::Mutex::new(crate::textindex::Score::default()), index_on: text_kept };
         store.fill_text_index(dir.as_deref()).await?;
 
         Ok(store)
@@ -552,12 +555,13 @@ impl SearchStore {
         }
 
         let kind_boost = *self.kind_boost.lock().map_err(|_| "the boosts are poisoned")?;
+        let most_joined = self.score.lock().map_err(|_| "the score is poisoned")?.most_joined.max(1);
         let pieces: Vec<&String> = matcher.long.iter().chain(&matcher.short).collect();
         let mut boosted = matcher.clone();
         let guard = self.tag_keys.read().map_err(|_| "the tags are poisoned")?;
         let Some(table) = guard.as_ref() else { return Ok(boosted) };
 
-        for length in 1..=crate::textindex::MOST_JOINED.min(pieces.len()) {
+        for length in 1..=most_joined.min(pieces.len()) {
             for window in pieces.windows(length) {
                 let joined: String = window.iter().map(|piece| piece.as_str()).collect();
 
@@ -2388,6 +2392,20 @@ impl SearchStore {
             now[place] = *boost;
         }
         *self.kind_boost.lock().map_err(|_| "the boosts are poisoned")? = now;
+
+        Ok(())
+    }
+
+    /// Sets the numbers of the score (`[search] score`): what each part of a query adds to it, and how many pieces of it are joined into one word. The text
+    /// index answers with them, and the tags are looked up under the joined words they make.
+    pub fn set_score(&self, score: crate::config::ScoreConfig) -> Result<()> {
+        // a window of 0 pieces would look the tags up under nothing, so the joined pieces are at least one
+        let score = crate::textindex::Score { starts: score.starts, joined: score.joined, author: score.author, own_spelling: score.own_spelling, most_joined: score.most_joined.max(1) };
+
+        if let Some(text) = &self.text {
+            text.set_score(score);
+        }
+        *self.score.lock().map_err(|_| "the score is poisoned")? = score;
 
         Ok(())
     }

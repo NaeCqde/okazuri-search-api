@@ -122,8 +122,11 @@ pub struct SearchConfig {
     /// the good ones first, each group in the order of the rows. The works after them stay in the order of the rows. 0: no such order.
     pub rank_window: usize,
     /// How much a query that names a tag adds to the score, by what the tag is (`tag`, `author`, `circle`, `weak`; the weight of the tag in the
-    /// `tags` table counts too). A kind that is not here keeps its default (1, 6, 4, 0.25).
+    /// `tags` table counts too). A kind that is not here keeps its default (1, 8, 8, 0.25).
     pub tag_boost: BTreeMap<String, f64>,
+    /// What each part of a query adds to the score (`[search.score]`), and how many pieces of it are joined into one word: the numbers that the text index
+    /// and the engine multiply by. A file without `[search.score]` searches exactly as the numbers the program had as constants.
+    pub score: ScoreConfig,
     /// Names of the sites (`GET /okazuri/sites`) that the searches and the prefetch do not ask (what is saved of them is still searched). The crawl and the
     /// verification have lists of their own: `[crawl] disabled_sites`.
     pub disabled_sites: Vec<String>,
@@ -170,6 +173,7 @@ impl Default for SearchConfig {
             max_candidates: 800_000,
             rank_window: 2000,
             tag_boost: BTreeMap::new(),
+            score: ScoreConfig::default(),
             disabled_sites: Vec::new(),
             skip_crawled: false,
             pin_db: false,
@@ -178,6 +182,39 @@ impl Default for SearchConfig {
             google_bridge_url: String::new(),
             google_bridge_token: String::new(),
         }
+    }
+}
+
+/// The numbers of the score of a search (`textindex.rs`, `engine.rs`): what the index multiplies the parts of a query by, so that the works that have the
+/// query as their title, their author or their spelling come first. The defaults are the numbers the program has always scored with, so an absent section
+/// searches as before. With `[search] tag_boost` these are all the numbers of the score: `starts`, `joined`, `author`, `own_spelling`, `translation` and
+/// `most_joined` here, the four kinds of a tag there.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct ScoreConfig {
+    /// What the score of a piece that starts a word of the title is multiplied by (the `starts` field of the index): a title whose word starts with the
+    /// piece comes before one that has the piece in the middle of a word.
+    pub starts: f32,
+    /// What the score of the pieces next to each other that make one word of the title is multiplied by (`rashou mon` is `Rashoumon`): more than a single
+    /// piece, because the whole word is the better answer. The program had `starts` and twice it.
+    pub joined: f32,
+    /// What the score of the author field (the words in the `[...]` at the start of the title) is multiplied by when it has every long piece of the query: a
+    /// work of the author that the query names comes first, whatever else it is called.
+    pub author: f32,
+    /// What the score of the spelling of the query is multiplied by, against the other spellings of the same word (`shinbun` against `shimbun`): the
+    /// spelling that was typed counts more.
+    pub own_spelling: f32,
+    /// What the score of a work of the other title (the translation of the query) is multiplied by, against a work of the query itself: a work that has the
+    /// query itself comes first.
+    pub translation: f32,
+    /// The most pieces of a query that are joined as one word of a title (`rashou mon` is `rashoumon`): it shapes the query itself, and the words that the
+    /// tags are looked up under. 0 is read as 1 (the pieces are not joined).
+    pub most_joined: usize,
+}
+
+impl Default for ScoreConfig {
+    fn default() -> Self {
+        Self { starts: 2.0, joined: 4.0, author: 8.0, own_spelling: 1.5, translation: 0.5, most_joined: 4 }
     }
 }
 
@@ -475,6 +512,26 @@ mod tests {
         assert_eq!(toml::from_str::<Config>("[log]\nqueries = \"errors\"").unwrap().log.queries, LogQueries::Errors);
         assert_eq!(toml::from_str::<Config>("[log]\nqueries = \"all\"").unwrap().log.queries, LogQueries::All);
         assert!(toml::from_str::<Config>("[log]\nqueries = \"sometimes\"").is_err());
+    }
+
+    #[test]
+    fn the_score_of_a_search_is_the_defaults_unless_the_file_sets_it() {
+        let config: Config = toml::from_str("[search.score]\nstarts = 1.5\njoined = 3.0\nauthor = 9.0\nown_spelling = 2.0\ntranslation = 0.25\nmost_joined = 2\n").unwrap();
+
+        assert_eq!((config.search.score.starts, config.search.score.joined, config.search.score.author), (1.5, 3.0, 9.0));
+        assert_eq!((config.search.score.own_spelling, config.search.score.translation), (2.0, 0.25));
+        assert_eq!(config.search.score.most_joined, 2);
+
+        // a file without the section, and a section with a key or two, keep the numbers the program scored with
+        let plain: Config = toml::from_str("[search]\nenabled = true\n").unwrap();
+        let partial: Config = toml::from_str("[search.score]\nauthor = 6.0\n").unwrap();
+
+        for score in [plain.search.score, ScoreConfig::default()] {
+            assert_eq!((score.starts, score.joined, score.author), (2.0, 4.0, 8.0));
+            assert_eq!((score.own_spelling, score.translation, score.most_joined), (1.5, 0.5, 4));
+        }
+        assert_eq!(partial.search.score.author, 6.0);
+        assert_eq!(partial.search.score.most_joined, 4);
     }
 
     #[test]
