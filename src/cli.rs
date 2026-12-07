@@ -535,6 +535,7 @@ async fn open_engine(config: &Config, romanizer: Arc<Romanizer>) -> Result<Arc<E
     store.read_tags_now().await?;
     store.set_max_candidates(config.search.max_candidates);
     store.set_kind_boost(&config.search.tag_boost)?;
+    store.set_score(config.search.score)?;
 
     // the bridge of Google Translate is in [translation], the engine reads it with the settings of the search
     let mut search = config.search.clone();

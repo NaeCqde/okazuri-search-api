@@ -29,8 +29,6 @@ use tokio::sync::{Mutex, Semaphore};
 /// never after more than the longest wait.
 /// An English text with fewer letters (squashed: no spaces or symbols) is not translated with the titles of Hitomi.La.
 const MIN_ENGLISH_KEY_CHARS: usize = 4;
-/// What the score of the works of the other title (the translation of the query) is multiplied by: a work that has the query itself comes first.
-const OTHER_TITLE_WEIGHT: f32 = 0.5;
 /// A Japanese text of no space and this many letters or less is one word (`is_one_word`).
 const ONE_WORD_JAPANESE_CHARS: usize = 5;
 const DEFAULT_RETRY_WAIT_SECS: u64 = 5;
@@ -1038,7 +1036,9 @@ impl Engine {
         let (candidates, items, indexed, rows) = match &matcher {
             Some(matcher) => {
                 let mut matchers = vec![(matcher, 1.0_f32)];
-                matchers.extend(other_matcher.as_ref().map(|other| (other, OTHER_TITLE_WEIGHT)));
+
+                // a work of the other title (the translation of the query) scores less, so a work that has the query itself comes first (`[search.score] translation`)
+                matchers.extend(other_matcher.as_ref().map(|other| (other, self.config.score.translation)));
 
                 self.indexed_items(request, &matchers, after.as_ref(), &fetched).await?
             }

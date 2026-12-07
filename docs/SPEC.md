@@ -57,7 +57,7 @@ okazuri-search-api convert "文"...       ローマ字を表示。文がなけ�
 
 ## 設定(`config.toml`、カレントディレクトリ)
 
-`[server]`(`host` 既定 `127.0.0.1`、`port` 既定 8000)、`[search]`(`enabled`、`db_path`、`ttl_hours` 720、`max_query_chars` 300、`timeout_secs`、`min_delay_ms`、`max_results_per_site`、`max_results` 100、`disabled_sites`)、`[cloudflare]`(`enabled`、`api`、`cache_minutes` 30。チャレンジの向こうのサイトを読むための、クッキー・User-Agent・proxy を返すサーバー)、`[magazine]`(Cloudflare の D1 の写し。`api_token` は環境変数 `CLOUDFLARE_API_TOKEN`。事前検索は `[magazine.prefetch]`)、`[cron]`(`[[cron.jobs]]`、値の `${NAME}` は環境変数)、`[romaji]`(`max_query_chars`、`[romaji.exceptions]`)。
+`[server]`(`host` 既定 `127.0.0.1`、`port` 既定 8000)、`[search]`(`enabled`、`db_path`、`ttl_hours` 720、`max_query_chars` 300、`timeout_secs`、`min_delay_ms`、`max_results_per_site`、`max_results` 100、`disabled_sites`)、`[search.score]`(検索のスコアに掛ける数。`starts` 2.0(タイトルの語の頭)、`joined` 4.0(並んだ区切りが 1 語になるもの)、`author` 8.0(`[...]` の作者)、`own_spelling` 1.5(打った綴り)、`translation` 0.5(訳の作品)、`most_joined` 4(1 語に繋ぐ区切りの数)。既定は今までと同じで、節がなければ動きは変わらない)、`[cloudflare]`(`enabled`、`api`、`cache_minutes` 30。チャレンジの向こうのサイトを読むための、クッキー・User-Agent・proxy を返すサーバー)、`[magazine]`(Cloudflare の D1 の写し。`api_token` は環境変数 `CLOUDFLARE_API_TOKEN`。事前検索は `[magazine.prefetch]`)、`[cron]`(`[[cron.jobs]]`、値の `${NAME}` は環境変数)、`[romaji]`(`max_query_chars`、`[romaji.exceptions]`)。
 
 ## 全件読み直し(`rewalk` コマンド)
 
