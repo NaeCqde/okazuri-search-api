@@ -384,6 +384,16 @@ impl TextIndex {
         Ok(top.into_iter().map(|((_, rowid), _)| rowid.0 as i64).collect())
     }
 
+    /// How many works the index has, and how many of them have each of `ids` as a tag: the more works a tag has, the less it tells one work from
+    /// another (`related_found` weighs the tags of a work by it, so that a tag that every work of a site has does not make every work a related one).
+    /// A tag that no work has counts none, and a document that the index does not have yet counts none either.
+    pub fn tag_counts(&self, ids: &[u64]) -> Result<(u64, Vec<u64>)> {
+        let searcher = self.reader.searcher();
+        let counts = ids.iter().map(|id| searcher.doc_freq(&Term::from_field_u64(self.fields.tag_ids, *id)).unwrap_or(0)).collect();
+
+        Ok((searcher.num_docs(), counts))
+    }
+
     /// The row numbers of every work that the pieces find, the smallest first.
     pub fn all(&self, matcher: &Matcher) -> Result<Vec<i64>> {
         let searcher = self.reader.searcher();

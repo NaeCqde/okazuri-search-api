@@ -2386,7 +2386,8 @@ impl SearchStore {
         Ok(found.and_then(|work| work.tags).map_or_else(Vec::new, |tags| tag_ids_of(&tags).collect()))
     }
 
-    /// The works that have almost all the tags of the work a search asked for, the ones that have the most of their weight first: (site, work). The tags
+    /// The works that have almost all the tags of the work a search asked for, the ones that share the most of its tags first (a tag that few works have
+    /// counts more than one that most of them have), then the ones that have the most of their weight: (site, work). The tags
     /// are the ids of `target_tags`; the share of a work is the weight of the tags of the target that it has over the weight of all of them, and only the
     /// works whose share reaches `[search.related] percent` come back. Nothing is written to the index: the works are found by the tags they already
     /// have in it (a `Matcher` with no piece and only tag boosts is a "has any of these tags" query, scored by the sum of their boosts).
@@ -2428,27 +2429,45 @@ impl SearchStore {
             return Ok(Vec::new());
         }
 
-        let matcher = crate::query::Matcher { long: Vec::new(), short: Vec::new(), alts: Default::default(), tag_boosts: boosts.clone() };
         self.sync_index().await?;
+        // how many works have each tag: a tag that most of them have tells one work from another less than a rare one, and it is weighed by that below
+        let (documents, counts) = self.text()?.tag_counts(&boosts.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
+        let rarity: Vec<f64> = counts.iter().map(|count| (1.0 + documents as f64 / (1.0 + *count as f64)).ln()).collect();
+        // the boost the index reads with knows the rarity too, so that the works that share the rare tags are among the ones it finds
+        let weighed: Vec<(u64, u32)> = boosts.iter().zip(&rarity).map(|((id, milli), rare)| (*id, (*milli as f64 * (1.0 + rare)) as u32)).collect();
+        let matcher = crate::query::Matcher { long: Vec::new(), short: Vec::new(), alts: Default::default(), tag_boosts: weighed };
         // more than `limit` are read, because the works that share too few of the tags are dropped below
         let rowids = self.text()?.best(&[(&matcher, 1.0)], 0, limit * 4)?;
-        let mut found: Vec<(f64, i64, IndexedRow)> = Vec::new();
+        let mut found: Vec<(usize, f64, f64, i64, IndexedRow)> = Vec::new();
 
         for row in self.load(&rowids).await? {
             let Some(tags) = &row.tags else { continue };
-            let shared: f64 = tag_ids_of(tags).filter_map(|id| boosts.iter().find(|(tag, _)| *tag == id as u64).map(|(_, milli)| f64::from(*milli))).sum();
+            let mut shared = 0.0_f64;
+            let mut together = 0_usize;
+            let mut rare = 0.0_f64;
+
+            for id in tag_ids_of(tags) {
+                if let Some(place) = boosts.iter().position(|(tag, _)| *tag == id as u64) {
+                    shared += f64::from(boosts[place].1);
+                    rare += rarity[place];
+                    together += 1;
+                }
+            }
 
             if shared * 100.0 >= percent * total {
-                found.push((shared / total, row.r, row));
+                found.push((together, rare, shared / total, row.r, row));
             }
         }
 
-        found.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        // the works that share the most tags come first; of two that share as many, the one that shares the rarer ones, then the one with more of their weight
+        found.sort_by(|a, b| {
+            b.0.cmp(&a.0).then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)).then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)).then(a.3.cmp(&b.3))
+        });
 
         Ok(found
             .into_iter()
             .take(limit)
-            .map(|(_, _, row)| (row.website, Candidate { site: 0, path: row.path, title: row.title, title_key: outside_key(&row.title_romaji), title_romaji: row.title_romaji, language: row.language }))
+            .map(|(_, _, _, _, row)| (row.website, Candidate { site: 0, path: row.path, title: row.title, title_key: outside_key(&row.title_romaji), title_romaji: row.title_romaji, language: row.language }))
             .collect())
     }
 
@@ -3864,6 +3883,34 @@ mod tests {
         assert!(store.tags_of("A", "/g/none/").await.unwrap().is_empty());
         assert!(store.related_found(&[], 10).await.unwrap().is_empty());
         assert!(store.related_found(&[9_999], 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_works_that_share_more_tags_come_before_the_works_that_share_fewer() {
+        let store = SearchStore::in_memory().await.unwrap();
+
+        store
+            .save(
+                "q",
+                "A",
+                1,
+                &Ok(vec![
+                    tagged("/g/target/", "Target", &["alpha", "beta", "gamma", "delta"]),
+                    tagged("/g/one/", "One", &["alpha"]),
+                    tagged("/g/all/", "All", &["alpha", "beta", "gamma"]),
+                    tagged("/g/half/", "Half", &["alpha", "beta"]),
+                ]),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // every tag that passes a quarter of the weight comes back, and the work that shares the most of them comes first
+        store.set_related(crate::config::RelatedConfig { enabled: true, percent: 20, most: 100 }).unwrap();
+
+        let ids = store.tags_of("A", "/g/target/").await.unwrap();
+        let found: Vec<String> = store.related_found(&ids, 10).await.unwrap().into_iter().map(|(_, work)| work.title).collect();
+        assert_eq!(found, ["Target", "All", "Half", "One"], "four tags, then three, then two, then one");
     }
 
     #[tokio::test]
