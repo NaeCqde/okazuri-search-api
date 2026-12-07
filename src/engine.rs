@@ -1254,8 +1254,9 @@ impl Engine {
             works.push(work);
         }
 
-        // the works whose title is the query stay first, the related works follow them, and everything else after them
-        let after_the_title = items.iter().rposition(|item| terms.answer_tier(&candidates.works[item.index as usize].title_romaji) == 0).map_or(0, |place| place + 1);
+        // the best work of that title stays first, the related works follow it, and everything else after them (a page is short: the works of the query
+        // itself would fill it and leave no room for them if they came after every one of those)
+        let after_the_title = items.iter().position(|item| terms.answer_tier(&candidates.works[item.index as usize].title_romaji) == 0).map_or(0, |place| place + 1);
         items.splice(after_the_title..after_the_title, related);
         // the page keeps its size and its one work more (the answer goes on when there is one): the related works take places of the rest
         items.truncate(request.limit.max(1) + 1);
