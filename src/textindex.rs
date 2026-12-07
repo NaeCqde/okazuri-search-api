@@ -54,7 +54,7 @@ pub struct Score {
 
 impl Default for Score {
     fn default() -> Self {
-        Self { starts: 2.0, joined: 4.0, author: 8.0, own_spelling: 1.5, most_joined: MOST_JOINED }
+        Self { starts: 2.0, joined: 4.0, author: 16.0, own_spelling: 1.5, most_joined: MOST_JOINED }
     }
 }
 
