@@ -217,7 +217,7 @@ pub struct ScoreConfig {
 
 impl Default for ScoreConfig {
     fn default() -> Self {
-        Self { starts: 2.0, joined: 4.0, author: 8.0, own_spelling: 1.5, translation: 0.5, most_joined: 4 }
+        Self { starts: 2.0, joined: 4.0, author: 16.0, own_spelling: 1.5, translation: 0.5, most_joined: 4 }
     }
 }
 
@@ -550,7 +550,7 @@ mod tests {
         let partial: Config = toml::from_str("[search.score]\nauthor = 6.0\n").unwrap();
 
         for score in [plain.search.score, ScoreConfig::default()] {
-            assert_eq!((score.starts, score.joined, score.author), (2.0, 4.0, 8.0));
+            assert_eq!((score.starts, score.joined, score.author), (2.0, 4.0, 16.0));
             assert_eq!((score.own_spelling, score.translation, score.most_joined), (1.5, 0.5, 4));
         }
         assert_eq!(partial.search.score.author, 6.0);
