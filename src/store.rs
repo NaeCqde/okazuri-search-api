@@ -244,8 +244,8 @@ const TAG_KEYS_FOR: Duration = Duration::from_secs(60);
 const TAG_TABLE_FOR: Duration = Duration::from_secs(3600);
 
 /// How much a match of a tag adds to the score, by kind (`TagKind`: a tag, an author, a circle, a weak tag), before the weight of the tag. An author and a
-/// circle are what a reader remembers a work by, so the name of one in a query counts much more than a plain tag.
-pub const KIND_BOOST: [f64; 4] = [1.0, 12.0, 8.0, 0.25];
+/// circle are what a reader remembers a work by, so the name of one in a query counts much more than a plain tag, and the two count the same.
+pub const KIND_BOOST: [f64; 4] = [1.0, 8.0, 8.0, 0.25];
 
 /// The directory of the text index of the titles: `<the name of the database file>.index`, beside the database file (`[search] db_path`).
 pub fn index_dir(path: &Path) -> std::path::PathBuf {
