@@ -127,6 +127,8 @@ pub struct SearchConfig {
     /// What each part of a query adds to the score (`[search.score]`), and how many pieces of it are joined into one word: the numbers that the text index
     /// and the engine multiply by. A file without `[search.score]` searches exactly as the numbers the program had as constants.
     pub score: ScoreConfig,
+    /// The works that have the tags of the work a query names (`[search.related]`): a search for the title of a saved work puts them high in the answer.
+    pub related: RelatedConfig,
     /// Names of the sites (`GET /okazuri/sites`) that the searches and the prefetch do not ask (what is saved of them is still searched). The crawl and the
     /// verification have lists of their own: `[crawl] disabled_sites`.
     pub disabled_sites: Vec<String>,
@@ -174,6 +176,7 @@ impl Default for SearchConfig {
             rank_window: 2000,
             tag_boost: BTreeMap::new(),
             score: ScoreConfig::default(),
+            related: RelatedConfig::default(),
             disabled_sites: Vec::new(),
             skip_crawled: false,
             pin_db: false,
@@ -215,6 +218,26 @@ pub struct ScoreConfig {
 impl Default for ScoreConfig {
     fn default() -> Self {
         Self { starts: 2.0, joined: 4.0, author: 8.0, own_spelling: 1.5, translation: 0.5, most_joined: 4 }
+    }
+}
+
+/// The works that have the tags of the work a query names (`store.rs`, `engine.rs`): a search for the title of a saved work puts the works that have almost
+/// all of its tags high in the answer, the ones that have the most of them first. The weight of a tag is its `tags.weight` times the boost of its kind
+/// (`[search] tag_boost`, the same numbers that a tag of a query scores with), so an author or a circle counts as much as the score counts it. A work
+/// whose tags have no weight at all has no related works.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RelatedConfig {
+    pub enabled: bool,
+    /// The share of the weight of the tags of that work (0..100) that a work must have to be put there. More than 100 is read as 100 (all the tags).
+    pub percent: u32,
+    /// The most works the tag search reads; the answer keeps as many of them as it has room for (`request.limit`).
+    pub most: usize,
+}
+
+impl Default for RelatedConfig {
+    fn default() -> Self {
+        Self { enabled: true, percent: 80, most: 100 }
     }
 }
 
