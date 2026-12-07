@@ -1055,7 +1055,7 @@ impl Engine {
         // the works that have almost all the tags of the work the query names come after the works of that title (`[search.related]`): only the plain
         // indexed answer of the first page has them (a query that is one of the titles of the plan is answered on top of it, and that order decides)
         let (candidates, items) = match (self.config.related.enabled, indexed, after.is_none()) {
-            (true, true, true) => self.related_items(request, &terms, &fetched, candidates, items).await?,
+            (true, true, true) => self.related_items(request, &terms, matcher.as_ref(), &fetched, candidates, items).await?,
             _ => (candidates, items),
         };
 
@@ -1211,6 +1211,7 @@ impl Engine {
         &self,
         request: &Request<'_>,
         terms: &Terms,
+        matcher: Option<&crate::query::Matcher>,
         fetched: &Fetched,
         candidates: Arc<Candidates>,
         mut items: Vec<Item>,
@@ -1246,6 +1247,12 @@ impl Engine {
             work.site = place as u16;
 
             if !known.insert((work.site, work.path.clone())) {
+                continue;
+            }
+
+            // a work that the query finds itself keeps its place in the answer: it is one of the works of the title, wherever its score puts it, and
+            // putting it after the first one as well would show it twice (page by page too: the answer of a page is cut after this)
+            if matcher.is_some_and(|matcher| matcher.accepts(&work.title_key, &work.title_romaji)) {
                 continue;
             }
             let is_new = !fetched.new.is_empty() && fetched.new.contains(&(name, work.path.clone()));
