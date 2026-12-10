@@ -56,6 +56,11 @@ min_delay_ms = 1000
 # [search.site_delay_ms]
 # "Hitomi.La" = 150
 # "E-Hentai" = 3000
+# The scheme and domain of a site (its name in GET /okazuri/sites; case does not matter), in place of the built-in origin.
+# Use this when a site moves to a new domain and restart the server: search results, live searches, the crawl, the verification,
+# Cloudflare cookies and the dataset export all move to the new origin, while old links are still recognized.
+# [search.site_origins]
+# "momon:GA" = "https://momon-ga.la"
 # The most works kept from one site's list page, and the most in one answer (a request may use limit=).
 max_results_per_site = 50
 max_results = 100

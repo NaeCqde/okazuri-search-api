@@ -112,6 +112,11 @@ pub struct SearchConfig {
     /// in place of `min_delay_ms` and of the delay the program knows for the site. Every request of the program to the site (a
     /// search, the prefetch, the crawl) keeps it together.
     pub site_delay_ms: BTreeMap<String, u64>,
+    /// The scheme and domain of a site, by the name of the site (`GET /okazuri/sites`; case does not matter),
+    /// in place of the built-in origin (`SiteDef::origin`): e.g. `"momon:GA" = "https://momon-ga.la"`.
+    /// Every URL of the site (search results, live searches, the crawl, the verification, Cloudflare cookies and
+    /// the dataset export) uses this origin, while the built-in pattern still recognizes the old address too.
+    pub site_origins: BTreeMap<String, String>,
     /// The most results kept from one site.
     pub max_results_per_site: usize,
     /// The most works in one answer (a request may ask for fewer with limit).
@@ -170,6 +175,7 @@ impl Default for SearchConfig {
             timeout_secs: 20,
             min_delay_ms: 1000,
             site_delay_ms: BTreeMap::new(),
+            site_origins: BTreeMap::new(),
             max_results_per_site: 50,
             max_results: 100,
             max_candidates: 800_000,
@@ -659,12 +665,13 @@ url = \"http://x\"
     #[test]
     fn reads_what_is_given_and_defaults_the_rest() {
         let config: Config = toml::from_str(
-            "[server]\nport = 9000\n\n[romaji.exceptions]\n\"ナース\" = \"nurse\"\n",
+            "[server]\nport = 9000\n\n[romaji.exceptions]\n\"ナース\" = \"nurse\"\n\n[search.site_origins]\n\"momon:GA\" = \"https://momon-ga.la\"\n",
         )
         .unwrap();
         assert_eq!(config.server.host, "127.0.0.1");
         assert_eq!(config.server.port, 9000);
         assert_eq!(config.romaji.exceptions.get("ナース").map(String::as_str), Some("nurse"));
+        assert_eq!(config.search.site_origins.get("momon:GA").map(String::as_str), Some("https://momon-ga.la"));
     }
 
     #[tokio::test]

@@ -69,7 +69,7 @@ pub fn sources() -> Vec<(&'static str, Source)> {
 
     vec![
         ("Hitomi.La", Source::Hitomi),
-        ("momon:GA", Source::WordPress("https://momon-ga.com/wp-json/wp/v2/posts?per_page=100&page={n}&orderby=date&order=desc&_fields=id,link,title,date,tags,class_list".to_string())),
+        ("momon:GA", Source::WordPress("https://momon-ga.la/wp-json/wp/v2/posts?per_page=100&page={n}&orderby=date&order=desc&_fields=id,link,title,date,tags,class_list".to_string())),
         ("Nya:Hentai", Source::WordPress("https://nyahentai.one/wp-json/wp/v2/posts?per_page=100&page={n}&orderby=date&order=desc&_fields=id,link,title,date,tags,class_list".to_string())),
         ("DLsite", pages("https://www.dlsite.com/books/fsr/=/language/jp/sex_category[0]/male/ana_flg/all/order/release_d/per_page/100/page/{n}/")),
         ("Wnacg", pages("https://www.wnacg.com/albums-index-page-{n}.html")),
@@ -301,12 +301,33 @@ struct Learner {
     queues: HashMap<&'static str, (u64, std::collections::VecDeque<String>, bool)>,
 }
 
+/// Moves the URLs of a built-in crawl `Source` to `site.origin()` when `[search.site_origins]` overrides the site's origin.
+fn rebase_source(source: Source, site: &Site) -> Source {
+    match source {
+        Source::Hitomi => Source::Hitomi,
+        Source::WordPress(url) => Source::WordPress(site.rebase(&url)),
+        Source::Pages(url) => Source::Pages(site.rebase(&url)),
+        Source::Cards(url) => Source::Cards(site.rebase(&url)),
+        Source::GalleryIds(url) => Source::GalleryIds(site.rebase(&url)),
+        Source::Lists(urls) => Source::Lists(urls.into_iter().map(|url| site.rebase(&url)).collect()),
+    }
+}
+
 impl Crawler {
     /// Checks `[crawl]` and finds its sites. The sites that the engine does not have are an error, so a typo shows at once.
     pub fn new(engine: Arc<Engine>, config: CrawlConfig) -> Result<Self> {
-        let named: Vec<(&str, Source)> = sources();
+        let named: Vec<(String, Source)> = sources()
+            .into_iter()
+            .map(|(name, source)| {
+                let source = match engine.site_named(name) {
+                    Some(index) => rebase_source(source, engine.site(index)),
+                    None => source,
+                };
+                (name.to_string(), source)
+            })
+            .collect();
 
-        Self::with_sources(engine, config, named.into_iter().map(|(name, source)| (name.to_string(), source)).collect())
+        Self::with_sources(engine, config, named)
     }
 
     pub fn with_sources(engine: Arc<Engine>, config: CrawlConfig, sources: Vec<(String, Source)>) -> Result<Self> {
@@ -842,8 +863,8 @@ impl Crawler {
             }
             Source::Lists(templates) => self.lists_step(index, templates, cursor, shard).await,
             Source::Cards(first) => {
-                let url = if cursor.is_empty() { first.as_str() } else { cursor };
-                let (page_url, body) = self.engine.get_page(index, url).await?;
+                let url = if cursor.is_empty() { first.clone() } else { site.rebase(cursor) };
+                let (page_url, body) = self.engine.get_page(index, &url).await?;
                 let links = site.read(&page_url, &body, MOST_LINKS)?;
                 let next = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
@@ -940,7 +961,7 @@ impl Crawler {
             Err(e) => return Err(e),
         };
         let links = site.read(&page_url, &body, MOST_LINKS)?;
-        let last = last_page(template, site.def.origin, &body);
+        let last = last_page(template, site.origin(), &body);
         let ended = links.is_empty() || last.is_some_and(|last| number + shard.1 > last);
         let next = if ended { after_list() } else { Some(format!("{list}:{}", number + shard.1)) };
 
@@ -990,7 +1011,7 @@ impl Crawler {
     /// Reads one page of a tag (or artist, group, ...) to learn the number of it. False when there is nothing left to learn.
     async fn learn_one(&self, index: usize, learner: &mut Learner) -> bool {
         let site = self.engine.site(index);
-        let origin = site.def.origin.trim_end_matches('/').to_string();
+        let origin = site.origin().to_string();
 
         // the attribute with the most numbers that works carry and that have no name yet
         let wanted = crate::sites::CARD_ATTRIBUTES
@@ -1074,7 +1095,7 @@ impl Crawler {
 
             for chunk in unknown.chunks(100) {
                 let list: Vec<String> = chunk.iter().map(u64::to_string).collect();
-                let url = format!("{}/wp-json/wp/v2/{attribute}?per_page=100&include={}&_fields=id,name", site.def.origin.trim_end_matches('/'), list.join(","));
+                let url = format!("{}/wp-json/wp/v2/{attribute}?per_page=100&include={}&_fields=id,name", site.origin(), list.join(","));
                 let Ok((_, answer)) = self.engine.get_page(index, &url).await else { continue };
                 let Ok(found) = serde_json::from_str::<Vec<serde_json::Value>>(&answer) else { continue };
                 let mut learned: Vec<(u64, String)> = Vec::new();
@@ -1687,5 +1708,30 @@ mod tests {
 
         let error = Crawler::with_sources(engine, config, vec![("Listed".to_string(), Source::Hitomi)]).err().unwrap();
         assert!(error.to_string().contains("Nowhere"), "{error}");
+    }
+
+    #[test]
+    fn rebase_source_moves_crawl_urls_to_the_overridden_origin() {
+        let overrides = std::collections::BTreeMap::from([
+            ("momon:GA".to_string(), "https://momon-ga.example".to_string()),
+            ("JComic".to_string(), "https://jcomic.example".to_string()),
+            ("RokuHentai".to_string(), "https://rokuhentai.example".to_string()),
+        ]);
+        let sites = crate::sites::all_with_origins(&overrides).unwrap();
+        let site = |name: &str| sites.iter().find(|s| s.def.name == name).unwrap();
+        let src = |name: &str| sources().into_iter().find(|(n, _)| *n == name).unwrap().1;
+
+        match rebase_source(src("momon:GA"), site("momon:GA")) {
+            Source::WordPress(url) => assert!(url.starts_with("https://momon-ga.example/wp-json/wp/v2/posts?"), "{url}"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match rebase_source(src("JComic"), site("JComic")) {
+            Source::Lists(urls) => assert!(urls.iter().all(|u| u.starts_with("https://jcomic.example/cat/"))),
+            other => panic!("unexpected {other:?}"),
+        }
+        match rebase_source(src("RokuHentai"), site("RokuHentai")) {
+            Source::Cards(url) => assert_eq!(url, "https://rokuhentai.example/_search?sort=recent"),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }
