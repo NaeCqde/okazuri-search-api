@@ -417,6 +417,7 @@ impl<'a> Request<'a> {
 #[derive(Debug, Clone, Serialize)]
 pub struct SiteInfo {
     pub name: &'static str,
+    pub origin: String,
     pub is_legal: bool,
     pub support: &'static str,
     pub has_search: bool,
@@ -452,7 +453,8 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(config: &SearchConfig, store: Arc<SearchStore>, romanizer: Arc<Romanizer>) -> Arc<Self> {
-        Self::with_sites(sites::all(), config, store, romanizer)
+        let sites = sites::all_with_origins(&config.site_origins).unwrap_or_else(|_| sites::all());
+        Self::with_sites(sites, config, store, romanizer)
     }
 
     pub fn with_sites(
@@ -659,6 +661,7 @@ impl Engine {
 
                 SiteInfo {
                     name,
+                    origin: site.origin().to_string(),
                     is_legal: site.def.legal,
                     support: if self.reads_through_cloudflare(site) { Support::Ready.as_str() } else { site.def.support.as_str() },
                     has_search: site.def.search.is_some(),
@@ -949,11 +952,8 @@ impl Engine {
     }
 
     /// The origin of the site and the path of a work: its address in two pieces, with no copy.
-    fn address_of<'a>(&self, sets: &'a [Arc<Candidates>], item: &Item) -> (&'a str, &'a str)
-    where
-        Self: 'a,
-    {
-        (self.sites[item.site as usize].def.origin, sets[item.set as usize].works[item.index as usize].path.as_str())
+    fn address_of<'a>(&'a self, sets: &'a [Arc<Candidates>], item: &Item) -> (&'a str, &'a str) {
+        (self.sites[item.site as usize].origin(), sets[item.set as usize].works[item.index as usize].path.as_str())
     }
 
     /// The rest of `search_all` when the indexes cannot answer the query and its other title as one: the other title is searched, and its works are put
@@ -1127,7 +1127,7 @@ impl Engine {
             }
         }
 
-        let origins: Vec<String> = self.sites.iter().map(|site| site.def.origin.to_lowercase()).collect();
+        let origins: Vec<String> = self.sites.iter().map(|site| site.origin().to_lowercase()).collect();
         let items = dedupe_items(&candidates.works, &origins, items);
         let items = rank_first(items, self.config.rank_window, |item| terms.answer_tier(&candidates.works[item.index as usize].title_romaji));
 
@@ -1448,7 +1448,7 @@ impl Engine {
 
         for (index, site) in self.sites.iter().enumerate() {
             if site.def.support == Support::Cloudflare || site.def.plain_agent {
-                found.push((site.def.name, self.get_page(index, site.def.origin).await.map(|(_, body)| body.len())));
+                found.push((site.def.name, self.get_page(index, site.origin()).await.map(|(_, body)| body.len())));
             }
         }
 
@@ -1464,7 +1464,7 @@ impl Engine {
     async fn client_of(&self, site: &Site) -> std::result::Result<(reqwest::Client, Option<String>), String> {
         match &self.cloudflare {
             Some(solver) if site.def.support == Support::Cloudflare => {
-                let (client, cookie) = solver.client_for(site.def.origin).await?;
+                let (client, cookie) = solver.client_for(site.origin()).await?;
                 Ok((client, Some(cookie)))
             }
             _ => Ok((self.client.clone(), None)),
@@ -1531,7 +1531,7 @@ impl Engine {
             if passport_cookie.is_some() && !renewed && matches!(status, 403 | 429 | 503) {
                 if let Some(solver) = &self.cloudflare {
                     log::debug!("search {}: HTTP {status} with the cookie of [cloudflare], asking for a new one", site.def.name);
-                    solver.forget(site.def.origin).await;
+                    solver.forget(site.origin()).await;
                     renewed = true;
                     continue;
                 }
@@ -1688,7 +1688,11 @@ impl Engine {
             return Ok((name, title, "page"));
         }
 
-        let (_, page) = self.get_page(index, &cleaned).await.map_err(Some)?;
+        let fetch_url = match &path {
+            Some(path) => site.address(path),
+            None => site.rebase(&cleaned),
+        };
+        let (_, page) = self.get_page(index, &fetch_url).await.map_err(Some)?;
 
         crate::titles::title_of_page(name, &page).map(|title| (name, title, "page")).ok_or_else(|| Some("the page has no title".to_string()))
     }

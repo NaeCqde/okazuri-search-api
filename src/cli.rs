@@ -546,8 +546,9 @@ async fn open_engine(config: &Config, romanizer: Arc<Romanizer>) -> Result<Arc<E
     if config.cloudflare.enabled && config.cloudflare.api.trim().is_empty() {
         return Err("[cloudflare] enabled = true needs api (the address of the server that gives the cookies)".into());
     }
+    let sites = crate::sites::all_with_origins(&search.site_origins)?;
 
-    Ok(Engine::new(&search, Arc::new(store), romanizer))
+    Ok(Engine::with_sites(sites, &search, Arc::new(store), romanizer))
 }
 
 fn d1_client(config: &Config) -> Result<D1Client> {
@@ -578,6 +579,10 @@ struct Background {
 impl Background {
     fn check(config: &Config) -> Result<Self> {
         let d1 = if config.magazine.enabled { Some(Arc::new(d1_client(config)?)) } else { None };
+
+        if config.search.enabled {
+            crate::sites::validate_origins(&config.search.site_origins)?;
+        }
 
         if config.magazine.prefetch.enabled {
             if !config.search.enabled {
@@ -1136,7 +1141,8 @@ async fn export(file: PathBuf, sites: Vec<String>, since: i64, config: Option<Pa
 async fn dataset(dir: PathBuf, config: Option<PathBuf>) -> Result<()> {
     let config = load(config).await?;
     let store = SearchStore::open(&config.search.db_path).await?;
-    let written = crate::dataset::write(&store, &crate::sites::all(), &dir).await?;
+    let sites = crate::sites::all_with_origins(&config.search.site_origins)?;
+    let written = crate::dataset::write(&store, &sites, &dir).await?;
 
     println!("{} works of {} sites written to {}", written.works, written.sites, dir.display());
 

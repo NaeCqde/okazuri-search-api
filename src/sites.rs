@@ -11,8 +11,9 @@
 //! leaves those sites out (the ones behind a Cloudflare challenge are read when `[cloudflare]` is on, `cloudflare.rs`).
 
 use crate::query::has_japanese;
+use crate::utils::Result;
 use regex::{Regex, RegexBuilder};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use url::Url;
 
@@ -231,11 +232,11 @@ pub const SITES: &[SiteDef] = &[
         ..site(
             "momon:GA",
             false,
-            "https://momon-ga.com",
-            r"^https://momon-ga\.com/(?:fanzine|magazine)/mo\d+.*",
-            Some("https://momon-ga.com/?s={q}"),
+            "https://momon-ga.la",
+            r"^https://momon-ga\.(?:com|la)/(?:fanzine|magazine)/mo\d+.*",
+            Some("https://momon-ga.la/?s={q}"),
             Support::Ready,
-            "",
+            "moved from momon-ga.com to momon-ga.la; both addresses are accepted",
         )
     },
     site(
@@ -442,6 +443,8 @@ pub const SITES: &[SiteDef] = &[
 /// A site with its patterns compiled.
 pub struct Site {
     pub def: &'static SiteDef,
+    origin: String,
+    search: Option<String>,
     pattern: Regex,
     filter: Option<Regex>,
     title: Title,
@@ -922,6 +925,13 @@ fn ehentai_extras(html: &str) -> HashMap<String, Extra> {
 
 impl Site {
     pub fn new(def: &'static SiteDef) -> Self {
+        Self::with_origin(def, None)
+    }
+
+    /// A site with an optional `[search.site_origins]` override (already normalized, without a trailing `/`):
+    /// the search URL, the work URLs and the crawl URLs move to the new origin, while `pattern` and `filter`
+    /// accept both the new origin and the built-in one.
+    pub fn with_origin(def: &'static SiteDef, origin_override: Option<&str>) -> Self {
         let build = |pattern: &str| {
             RegexBuilder::new(pattern)
                 .case_insensitive(true)
@@ -929,14 +939,31 @@ impl Site {
                 .unwrap_or_else(|e| panic!("the pattern of {} is wrong: {e}", def.name))
         };
 
+        let def_origin = def.origin.trim_end_matches('/');
+        let origin = origin_override.map(|o| o.trim().trim_end_matches('/')).unwrap_or(def_origin).to_string();
+        let overridden = !origin.eq_ignore_ascii_case(def_origin);
+
+        let search = def.search.map(|template| if overridden { rebase_url(template, def_origin, &origin) } else { template.to_string() });
+        let pattern = if overridden { build(&add_origin_to_pattern(def.pattern, &origin)) } else { build(def.pattern) };
+        let filter = def.filter.map(|f| if overridden { build(&add_origin_to_pattern(f, &origin)) } else { build(f) });
         let title = TITLES.iter().find(|(name, _)| *name == def.name).map_or(Title::Text, |(_, title)| *title);
 
-        Site { def, pattern: build(def.pattern), filter: def.filter.map(build), title }
+        Site { def, origin, search, pattern, filter, title }
+    }
+
+    /// The scheme and domain of the pages of works (without a trailing `/`): `[search.site_origins]` when set, else `def.origin`.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Replaces the site's built-in origin at the start of `url` with `self.origin()` when `[search.site_origins]` moved it.
+    pub fn rebase(&self, url: &str) -> String {
+        rebase_url(url, self.def.origin, &self.origin)
     }
 
     /// The address of the search page for `query`. `None` for a site with no search URL.
     pub fn search_url(&self, query: &str) -> Option<String> {
-        self.def.search.map(|template| {
+        self.search.as_deref().map(|template| {
             // {q+} writes a space as + (DLsite answers 403 to %20 in a path); {p+} does the same and puts a query without
             // Japanese in double quotes: DLsite finds the words in any place and lists the newest first, so an old issue
             // (COMIC E×E 11) is on page 3 of a plain search, and the first of a search for the phrase
@@ -952,7 +979,7 @@ impl Site {
 
     /// The address of a work's page from its saved path.
     pub fn address(&self, path: &str) -> String {
-        format!("{}{}", self.def.origin, path)
+        format!("{}{}", self.origin, path)
     }
 
     /// Whether the address is the page of a work of this site (the pattern of `websites.ts`).
@@ -1013,7 +1040,7 @@ impl Site {
     }
 
     /// The works of an answer of the search, whatever its format: the page, or the JSON that holds the cards.
-    pub fn read(&self, page_url: &str, body: &str, limit: usize) -> Result<Vec<Link>, String> {
+    pub fn read(&self, page_url: &str, body: &str, limit: usize) -> std::result::Result<Vec<Link>, String> {
         match self.def.format {
             Format::Html => Ok(self.extract(page_url, body, limit)),
             Format::Hitomi => Err("the answer of this site is not a page".to_string()),
@@ -1187,8 +1214,92 @@ pub fn toggle_slash(path: &str) -> String {
     }
 }
 
+/// Validates and normalizes an origin from `[search.site_origins]`: `http://` or `https://`, a host,
+/// optional port, and no path (other than a trailing `/`), query, fragment, or userinfo.
+pub fn normalize_origin(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|e| format!("{raw:?} is not a valid URL: {e}"))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("{raw:?} has to start with http:// or https://"));
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!("{raw:?} has no host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{raw:?} must not have a user or password"));
+    }
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!("{raw:?} must be an origin only (scheme and host, no path or query)"));
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Checks every entry of `[search.site_origins]`: known site name and valid `http://`/`https://` origin.
+pub fn validate_origins(origins: &BTreeMap<String, String>) -> Result<()> {
+    for (name, raw) in origins {
+        if !SITES.iter().any(|def| def.name.eq_ignore_ascii_case(name)) {
+            return Err(format!("[search.site_origins]: unknown site {name:?}").into());
+        }
+        normalize_origin(raw).map_err(|e| format!("[search.site_origins] {name:?}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Replaces `old_origin` at the start of `url` (matching host and port, whatever the scheme) with `new_origin`.
+/// Works on URL templates (`{q}`, `{n}`, non-ASCII characters) without percent-encoding the rest of the URL.
+fn rebase_url(url: &str, old_origin: &str, new_origin: &str) -> String {
+    let old_origin = old_origin.trim_end_matches('/');
+    let new_origin = new_origin.trim_end_matches('/');
+    if old_origin.eq_ignore_ascii_case(new_origin) {
+        return url.to_string();
+    }
+    let Ok(old_parsed) = Url::parse(old_origin) else { return url.to_string() };
+    let Some(scheme_end) = url.find("://") else { return url.to_string() };
+    let after_scheme = scheme_end + 3;
+    let authority_end = url[after_scheme..].find(['/', '?', '#']).map_or(url.len(), |i| after_scheme + i);
+    let Ok(url_origin) = Url::parse(&url[..authority_end]) else { return url.to_string() };
+
+    let same_host = old_parsed.host_str().zip(url_origin.host_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if same_host && old_parsed.port() == url_origin.port() {
+        format!("{new_origin}{}", &url[authority_end..])
+    } else {
+        url.to_string()
+    }
+}
+
+/// Extends a `^https?://<host>/<path>` regex so it also matches `new_origin` with the same `<path>`.
+fn add_origin_to_pattern(pattern: &str, new_origin: &str) -> String {
+    let Some(rest_after_hat) = pattern.strip_prefix('^') else { return pattern.to_string() };
+    let Some(scheme_end) = rest_after_hat.find("://") else { return pattern.to_string() };
+    let after_scheme = scheme_end + 3;
+    let Some(rel_slash) = rest_after_hat[after_scheme..].find('/') else { return pattern.to_string() };
+    let slash = after_scheme + rel_slash;
+    let old_origin_pat = &rest_after_hat[..slash];
+    let path_pat = &rest_after_hat[slash..];
+    let new_escaped = regex::escape(new_origin.trim_end_matches('/'));
+
+    format!("^(?:{new_escaped}|{old_origin_pat}){path_pat}")
+}
+
 pub fn all() -> Vec<Site> {
     SITES.iter().map(Site::new).collect()
+}
+
+/// Every site, with any `[search.site_origins]` overrides applied.
+pub fn all_with_origins(origins: &BTreeMap<String, String>) -> Result<Vec<Site>> {
+    validate_origins(origins)?;
+    Ok(SITES
+        .iter()
+        .map(|def| {
+            let override_origin = origins
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(def.name))
+                .and_then(|(_, raw)| normalize_origin(raw).ok());
+            Site::with_origin(def, override_origin.as_deref())
+        })
+        .collect())
 }
 
 /// The text of a link as the page writes it; the `title` attribute or the `alt` of an image when the link
@@ -1349,7 +1460,7 @@ mod tests {
         assert_eq!(percent_encode("a&b=c/d"), "a%26b%3Dc%2Fd");
         assert_eq!(
             site("momon:GA").search_url("快楽天").unwrap(),
-            "https://momon-ga.com/?s=%E5%BF%AB%E6%A5%BD%E5%A4%A9"
+            "https://momon-ga.la/?s=%E5%BF%AB%E6%A5%BD%E5%A4%A9"
         );
         assert!(site("MasDr").search_url("x").is_none());
         // DLsite refuses %20 in the path: a space is +
@@ -1429,7 +1540,7 @@ mod tests {
 
     #[test]
     fn the_address_is_put_back_from_the_origin_and_the_path() {
-        assert_eq!(site("momon:GA").address("/fanzine/mo1/"), "https://momon-ga.com/fanzine/mo1/");
+        assert_eq!(site("momon:GA").address("/fanzine/mo1/"), "https://momon-ga.la/fanzine/mo1/");
         assert_eq!(
             site("同人の森").address("/comics/detail?uuid=abc"),
             "https://doujinnomori.com/comics/detail?uuid=abc"
@@ -1705,5 +1816,44 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].title, "Alpha [DL]");
         assert_eq!(links[0].extra.tags, vec![Tag::new("circle (name)", TagKind::Author), Tag::new("同人", TagKind::Tag)]);
+    }
+
+    #[test]
+    fn site_origins_override_moves_urls_and_keeps_matching_both_domains() {
+        let overrides = BTreeMap::from([
+            ("momon:ga".to_string(), "https://momon-ga.example/".to_string()),
+            ("177Picyy".to_string(), "https://177picyy.net".to_string()),
+        ]);
+        let sites = all_with_origins(&overrides).unwrap();
+        let momon = sites.iter().find(|s| s.def.name == "momon:GA").unwrap();
+        let picyy = sites.iter().find(|s| s.def.name == "177Picyy").unwrap();
+
+        assert_eq!(momon.origin(), "https://momon-ga.example");
+        assert_eq!(momon.address("/fanzine/mo1/"), "https://momon-ga.example/fanzine/mo1/");
+        assert_eq!(momon.search_url("快楽天").unwrap(), "https://momon-ga.example/?s=%E5%BF%AB%E6%A5%BD%E5%A4%A9");
+        assert!(momon.matches("https://momon-ga.example/fanzine/mo123/"));
+        assert!(momon.matches("https://momon-ga.la/fanzine/mo123/"));
+        assert!(momon.matches("https://momon-ga.com/fanzine/mo123/"));
+        assert!(!momon.matches("https://other.example/fanzine/mo123/"));
+
+        let html = r#"<a href="https://momon-ga.example/fanzine/mo3813165/"><img src="x" alt="Title" /></a>"#;
+        assert_eq!(momon.extract("https://momon-ga.example/?s=x", html, 10), vec![link("/fanzine/mo3813165/", "Title")]);
+
+        // scheme change (http -> https) and crawl URL rebasing across scheme mismatch
+        assert_eq!(picyy.origin(), "https://177picyy.net");
+        assert_eq!(picyy.rebase("https://www.177picyy.com/wp-json/wp/v2/posts?page={n}"), "https://177picyy.net/wp-json/wp/v2/posts?page={n}");
+        assert!(picyy.matches("https://177picyy.net/html/123/"));
+        assert!(picyy.matches("http://www.177picyy.com/html/123/"));
+    }
+
+    #[test]
+    fn site_origins_rejects_unknown_sites_and_invalid_origins() {
+        let unknown = BTreeMap::from([("NoSuchSite".to_string(), "https://example.com".to_string())]);
+        assert!(validate_origins(&unknown).is_err());
+
+        for bad in ["momon-ga.la", "ftp://momon-ga.la", "https://momon-ga.la/path", "https://momon-ga.la/?a=1", "https://user:pass@momon-ga.la"] {
+            let map = BTreeMap::from([("momon:GA".to_string(), bad.to_string())]);
+            assert!(validate_origins(&map).is_err(), "{bad} should be rejected");
+        }
     }
 }

@@ -14,7 +14,7 @@ const PATTERNS: &[(&str, &str)] = &[
     ("IMHentai", r"<h1>(?<title>.+)</h1>"),
     (
         "momon:GA",
-        r#"<h1>(?<title>.+)</h1>(?:(?:\n|\t|.)+作者</div>.+https://momon-ga\.com/cartoonist/[^ ]+ rel="tag">(?<artist>[^<]+)?</a>)?"#,
+        r#"<h1>(?<title>.+)</h1>(?:(?:\n|\t|.)+作者</div>.+https?://[^/]+/cartoonist/[^ ]+ rel="tag">(?<artist>[^<]+)?</a>)?"#,
     ),
     (
         "Nya:Hentai",
@@ -104,6 +104,11 @@ mod tests {
         assert_eq!(title_of_page("Sukebei", "<title>名前 | Sukebei | Nyaa</title>").as_deref(), Some("名前"));
         // a page of momon:GA with no author block still has its title
         assert_eq!(title_of_page("momon:GA", "<h1>[Circle] 作品名</h1>\n<div id=\"post-meta\"></div><h1>パロディ</h1>").as_deref(), Some("[Circle] 作品名"));
+        // a page of momon:GA with an author block works on any domain (momon-ga.com, momon-ga.la, ...)
+        assert_eq!(
+            title_of_page("momon:GA", r#"<h1>作品名</h1><div>作者</div><a href="https://momon-ga.la/cartoonist/foo/" rel="tag">作者A</a>"#).as_deref(),
+            Some("作品名 作者A")
+        );
         assert_eq!(title_of_page("R18Best", r#"<h1 class="entry-title">作品名</h1>"#).as_deref(), Some("作品名"));
         assert_eq!(title_of_page("177Picyy", r#"<h1 class="entry-title">[中文] 作品名[183P]</h1>"#).as_deref(), Some("[中文] 作品名[183P]"));
         assert_eq!(title_of_page("Wnacg", "<p>no title</p>"), None);
