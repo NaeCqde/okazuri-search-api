@@ -1,19 +1,16 @@
 # 変更点
 
-最新の変更(`api: /health を JSON で返し、準備完了まで 200 を返さない`)の内容です。このファイルはコミットごとに書き換えます。
+最新の変更(`cloudflare: サイトごとの問い合わせを同時に走らせる`)の内容です。このファイルはコミットごとに書き換えます。
 
 ## やったこと
 
-- `GET /health` および `GET /api/v1/health` の応答を `text/plain` の `ok` から JSON(`application/json; charset=utf-8`)に変更しました。
-  - 準備完了時: ステータス `200` と `{"code": 200, "message": "ok", "timestamp": <UNIX秒>}`
-  - `[magazine]` が有効でカタログのコピー(`mirror_path`)がまだ作られていない間: ステータス `503` と `{"code": 503, "message": "not ready", "timestamp": <UNIX秒>}`
-- 起動時の `Crawler` / `Verifier` の初期化とワーカー設定の検証を `TcpListener::bind` の前に移動し、すべての同期的な初期化(辞書・DB・検索インデックス・タグ・クローラ/検証設定)が終わるまでポートを待ち受けないようにしました。
+- `Solver::client_for`(`src/cloudflare.rs`)が、クッキーを保持する `kept` の mutex を持ったままサーバーに問い合わせていたのをやめました。冷えた状態では 6 サイト分の問い合わせが 1 本ずつ直列になり、サーバー側の `CONCURRENCY`(同時に挑戦できるタブ数)が活きていませんでした。
+- 問い合わせの前に一度ロックを取って保持を確かめ、無ければ**ロックを離してから**問い合わせ、答えを入れるときに取り直して二重に確かめます。同じサイトを同時に 2 つの要求が問い合わせた場合は、先に入ったほうのパスポートを残します(クッキーが入れ替わらない)。
+- `held()`(`src/cloudflare.rs`)を足して「まだ使えるパスポート」の判定を 1 箇所にまとめました。
+- テスト `the_holds_of_two_sites_are_asked_at_the_same_time`(`src/cloudflare.rs`)を足しました。300 ms 遅れて答えるサーバーに 2 サイトを同時に問い合わせ、2 つが重なって走り、550 ms 未満で終わることを確かめます。
+- `docs/SPEC.md` の `[cloudflare]` に「サイトごとの問い合わせは同時に走る」を書きました。
 
 ## 変わらないこと
 
-- `GET /health` と `GET /api/v1/health` の `Cache-Control` は引き続き `no-store` です。
-- 他のエンドポイントの挙動は変わりません。
-
-## テスト
-
-`cargo test`: 354 件 + golden 3 件通過。
+- HTTP の口(`GET /?url=…`、`?fresh=1`)と、okazuri 側の `[cloudflare]` の設定項目は変わりません。
+- 保持の期限(`cache_minutes`)も、`forget()` の動きも変わりません。

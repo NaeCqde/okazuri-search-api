@@ -38,6 +38,9 @@ struct Entry {
     at: Instant,
 }
 
+/// How long asking the server of the cookies may take, at least.
+const ASK_TIMEOUT_FLOOR: Duration = Duration::from_secs(90);
+
 pub struct Solver {
     api: String,
     ttl: Duration,
@@ -58,21 +61,21 @@ impl Solver {
         if config.api.trim().is_empty() {
             return Err("[cloudflare] enabled = true needs api (the address of the server that gives the cookies)".to_string());
         }
-        let http = reqwest::Client::builder().timeout(timeout).user_agent(user_agent).build().map_err(|e| format!("[cloudflare]: {e}"))?;
+        // The server of the cookies passes a challenge in its own time (a browser is one and it opens a tab at a time), so
+        // asking is given a longer budget than reading a page: a short one would fail the site before the challenge is over.
+        let http = reqwest::Client::builder().timeout(timeout.max(ASK_TIMEOUT_FLOOR)).user_agent(user_agent).build().map_err(|e| format!("[cloudflare]: {e}"))?;
 
         Ok(Some(Self { api: config.api.trim().to_string(), ttl: Duration::from_secs(config.cache_minutes.max(1) * 60), timeout, user_agent, http, kept: Mutex::new(HashMap::new()) }))
     }
 
     /// The client (with the User-Agent and the proxy of the passport) and the cookie to send to the site at `origin`.
     pub async fn client_for(&self, origin: &str) -> Result<(reqwest::Client, String), String> {
-        let mut kept = self.kept.lock().await;
-
-        if let Some(entry) = kept.get(origin) {
-            if entry.at.elapsed() < self.ttl {
-                return Ok((entry.client.clone(), entry.cookie.clone()));
-            }
+        if let Some(found) = self.held(origin).await {
+            return Ok(found);
         }
 
+        // The lock is not held while the server is asked: a challenge takes up to a minute, and holding it here would line every
+        // cold site up behind the first one (the server asks the browser for `CONCURRENCY` sites at once, so the asks overlap).
         let passport = self.ask(origin).await?;
         let mut builder = reqwest::Client::builder().timeout(self.timeout).user_agent(passport.user_agent.filter(|ua| !ua.trim().is_empty()).unwrap_or_else(|| self.user_agent.to_string()));
         if let Some(proxy) = passport.proxy.as_deref().map(str::trim).filter(|proxy| !proxy.is_empty()) {
@@ -80,9 +83,24 @@ impl Solver {
         }
         let client = builder.build().map_err(|e| format!("[cloudflare]: {e}"))?;
 
+        let mut kept = self.kept.lock().await;
+        // another request may have asked for the same site meanwhile (the server answers one challenge with the same tab): its
+        // passport is the one that stays, so that one cookie is not replaced every time two requests race
+        if let Some(entry) = kept.get(origin) {
+            if entry.at.elapsed() < self.ttl {
+                return Ok((entry.client.clone(), entry.cookie.clone()));
+            }
+        }
         kept.insert(origin.to_string(), Entry { client: client.clone(), cookie: passport.cookie.clone(), at: Instant::now() });
 
         Ok((client, passport.cookie))
+    }
+
+    /// The passport that is still good for `origin`, if one is kept.
+    async fn held(&self, origin: &str) -> Option<(reqwest::Client, String)> {
+        let kept = self.kept.lock().await;
+        let entry = kept.get(origin)?;
+        (entry.at.elapsed() < self.ttl).then(|| (entry.client.clone(), entry.cookie.clone()))
     }
 
     /// The passport is no good any more (Cloudflare turned a page away): the next request asks for a new one.
@@ -160,6 +178,43 @@ mod tests {
         let no_json = serve("hello", Arc::new(AtomicUsize::new(0))).await;
         let solver = Solver::new(&config(no_json), Duration::from_secs(5), "ua").unwrap().unwrap();
         assert!(solver.client_for("https://site.example").await.unwrap_err().contains("JSON"));
+    }
+
+    /// A server that answers after `delay`, and counts how many asks are in it at once.
+    async fn slow(delay: Duration, most: Arc<AtomicUsize>, in_flight: Arc<AtomicUsize>) -> String {
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+                let (delay, most, in_flight) = (delay, most.clone(), in_flight.clone());
+                async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let cookie = format!("cf_clearance={}", q.get("url").cloned().unwrap_or_default());
+                    ([("content-type", "application/json")], format!(r#"{{"cookie":"{cookie}","user_agent":"UA/1","proxy":null}}"#))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{address}/")
+    }
+
+    #[tokio::test]
+    async fn the_holds_of_two_sites_are_asked_at_the_same_time() {
+        let (most, in_flight) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let api = slow(Duration::from_millis(300), most.clone(), in_flight).await;
+        let solver = Arc::new(Solver::new(&config(api), Duration::from_secs(5), "ua").unwrap().unwrap());
+
+        let started = Instant::now();
+        let (one, two) = tokio::join!(solver.client_for("https://one.example"), solver.client_for("https://two.example"));
+        one.unwrap();
+        two.unwrap();
+
+        assert_eq!(most.load(Ordering::SeqCst), 2, "the one ask waited for the other");
+        assert!(started.elapsed() < Duration::from_millis(550), "took {:?}", started.elapsed());
     }
 
     #[tokio::test]

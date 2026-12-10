@@ -1526,9 +1526,10 @@ impl Engine {
 
             let page_url = response.url().to_string();
             let bytes = response.bytes().await.map_err(|e| e.without_url().to_string())?;
+            let page = String::from_utf8_lossy(&bytes).into_owned();
 
             // Cloudflare turned the page away although the cookie was sent: the passport is old, the server of the cookies is asked for a new one (once)
-            if passport_cookie.is_some() && !renewed && matches!(status, 403 | 429 | 503) {
+            if passport_cookie.is_some() && !renewed && (matches!(status, 403 | 429 | 503) || is_challenge(status, &page)) {
                 if let Some(solver) = &self.cloudflare {
                     log::debug!("search {}: HTTP {status} with the cookie of [cloudflare], asking for a new one", site.def.name);
                     solver.forget(site.origin()).await;
@@ -1537,7 +1538,7 @@ impl Engine {
                 }
             }
 
-            break (status, page_url, String::from_utf8_lossy(&bytes).into_owned());
+            break (status, page_url, page);
         };
 
         if is_challenge(status, &body) {
