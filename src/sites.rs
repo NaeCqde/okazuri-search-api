@@ -1422,10 +1422,17 @@ pub fn percent_encode(text: &str) -> String {
     encoded
 }
 
-/// Does the page look like a Cloudflare challenge instead of the site?
+/// Does the page look like a Cloudflare challenge instead of the site? A challenge is also answered with 200 once the
+/// cookie stops being accepted (HentaiCore does that), so the words are looked at whatever the status is.
 pub fn is_challenge(status: u16, html: &str) -> bool {
-    matches!(status, 403 | 429 | 503)
-        && (html.contains("Just a moment") || html.contains("cf-chl") || html.contains("Attention Required"))
+    // the marks only a challenge carries whatever the status is; the words a page may say itself only trust a status that
+    // was turned away
+    let marked = html.contains("cf-chl") || html.contains("Performing security verification");
+    match status {
+        200 => marked,
+        403 | 429 | 503 => marked || html.contains("Just a moment") || html.contains("Attention Required"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1438,6 +1445,15 @@ mod tests {
 
     fn link(path: &str, title: &str) -> Link {
         Link { path: path.into(), title: title.into(), extra: Default::default() }
+    }
+
+    #[test]
+    fn a_challenge_is_a_challenge_whatever_the_status() {
+        assert!(is_challenge(403, "<title>Just a moment...</title>"));
+        assert!(is_challenge(200, "<h1>Performing security verification</h1>"), "HentaiCore answers its challenge with 200");
+        assert!(is_challenge(200, "<div id=\"cf-chl-widget\"></div>"));
+        assert!(!is_challenge(200, "<title>[Circle] A work</title>"));
+        assert!(!is_challenge(500, "<title>Just a moment...</title>"));
     }
 
     #[test]
