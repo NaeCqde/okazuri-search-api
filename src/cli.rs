@@ -5,7 +5,6 @@
 
 use crate::api::{self, AppState};
 use crate::config::{self, Config};
-use crate::cron::{expand, Scheduler};
 use crate::d1::D1Client;
 use crate::engine::{Engine, Live, Request};
 use crate::crawl::Crawler;
@@ -14,7 +13,7 @@ use crate::fill::TitleTranslator;
 use crate::prefetch::Prefetcher;
 use crate::romanizer::{Loanwords, Romanizer};
 use crate::store::SearchStore;
-use crate::utils::Result;
+use crate::utils::{expand, Result};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,7 +26,7 @@ pub const USAGE: &str = "okazuri-search-api\n\n\
 Usage: okazuri-search-api [command]\n\n\
 (no command)                           Start the server (same as `serve`)\n\
 serve                                  Start the server on the port of the config file, and what it switches on: [search],\n\
-                                       [magazine] with [magazine.prefetch], and [cron]\n\
+                                       [magazine] with [magazine.prefetch]\n\
     --config <path>      Config file (default: config.toml in the current directory;\n\
                          a file that does not exist means the defaults)\n\
     --host <address>     Address to listen on (default: [server] host, 127.0.0.1)\n\
@@ -641,7 +640,6 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
     let port = port.unwrap_or(config.server.port);
 
     // all of this is checked before the dictionary is loaded, so a mistake in the settings shows at once
-    let scheduler = Scheduler::new(&config.cron, &|name| std::env::var(name).ok())?;
     let background = Background::check(&config)?;
 
     let romanizer = load_romanizer(&config)?;
@@ -717,22 +715,18 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
         .map_err(|e| format!("cannot listen on {address}: {e}"))?;
     log::info!("listening on http://{}", listener.local_addr()?);
     log::info!(
-        "search: {}, magazine: {}, prefetch: {}, crawl: {}, verify: {}, fill: {}, cron: {}",
+        "search: {}, magazine: {}, prefetch: {}, crawl: {}, verify: {}, fill: {}",
         on_off(config.search.enabled),
         on_off(config.magazine.enabled),
         on_off(config.magazine.prefetch.enabled),
         on_off(config.crawl.enabled),
         on_off(config.crawl.verify.enabled),
         on_off(config.translation.fill.enabled),
-        on_off(scheduler.is_some()),
     );
 
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
     let wake = Arc::new(Notify::new());
 
-    if let Some(cron) = scheduler {
-        tasks.push(cron.spawn());
-    }
     if config.search.enabled && config.search.pin_db {
         tasks.push(tokio::spawn(crate::pin::run(config.search.db_path.clone())));
     }

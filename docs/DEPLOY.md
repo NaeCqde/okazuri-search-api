@@ -45,36 +45,6 @@ curl http://127.0.0.1:8000/health
 
 任意の `config.toml` は、作業ディレクトリから読みます(サービスに `WorkingDirectory=` を指定してください)。`--config` で指定することもできます。
 
-## 定期リクエスト(`[cron]`)
-
-サーバーは、このマシンから呼ぶ必要があるサービスのために、決まった時刻に HTTP リクエストを送れます。`config.toml` の `[cron]` で
-`enabled = true` にするまでは、オフです。
-
-```toml
-[cron]
-enabled = true
-utc_offset = "+09:00"            # スケジュールを読む時計(既定は UTC)
-
-[[cron.jobs]]
-name = "okazuri-fetch-magazines"
-schedule = "*/10 * * * *"        # 分 時 日 月 曜日
-method = "POST"
-url = "https://okazuri-bot.example.workers.dev/internal/fetch-magazines"
-timeout_secs = 150               # Worker は、約 1 分でできることをやり終えたら応答します
-
-[cron.jobs.headers]
-Authorization = "Bearer ${CRON_SECRET}"   # 環境変数 CRON_SECRET
-```
-
-- 秘密の値は環境変数から読みます。systemd では、`config.toml` ではなく `EnvironmentFile=`(サービスのユーザーだけが読めるファイル)に
-  置いてください。設定されていない変数があると、起動が止まります。
-- セクションの誤り(スケジュール、URL、足りない変数)があると、辞書を読み込む前に、ジョブの名前を挙げたメッセージを出して起動が止まります。
-- 毎分、すべてのジョブについて、スケジュールが合うかどうかを調べます。次の時刻が来ても前の実行が終わっていないジョブは、飛ばされます
-  (`timeout_secs`。既定は 30 秒で、止まったままのリクエストを終わらせます)。各リクエストの結果(ステータスと応答の先頭)はログに書かれ、
-  2xx でないステータスは警告になります。
-- スケジュールは `utc_offset` で読みます。これは固定のオフセットで、夏時間はありません。
-- リクエストは再試行されず、逃した分(マシンが止まっていたとき)の埋め合わせもしません。
-
 ## 検索エンジン
 
 `[search]` は結果を SQLite ファイル(`search.db`)に、`[magazine]` は雑誌のテーブルの写しを別のファイル(`d1-mirror.db`)に保存します。

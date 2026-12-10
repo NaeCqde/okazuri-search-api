@@ -15,7 +15,7 @@
 //! `shard = "k/N"` splits the first walk between N machines (page n is read by the machine whose k is the rest of n / N).
 
 use crate::config::CrawlConfig;
-use crate::cron::{parse_utc_offset, Minute, Schedule};
+use crate::schedule::{parse_utc_offset, Minute, Schedule};
 use crate::engine::Engine;
 use crate::sites::{decode, Link, Site};
 use crate::utils::Result;

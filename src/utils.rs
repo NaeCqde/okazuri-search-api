@@ -29,6 +29,27 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// `${NAME}` in a config value is replaced by the environment variable NAME, so that a secret does
+/// not have to be written in `config.toml`. A variable that is not set is an error.
+pub fn expand(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(start) = rest.find("${") {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after.find('}').ok_or_else(|| format!("{text:?} has a ${{ that is never closed"))?;
+        let name = &after[..end];
+        let value = lookup(name).ok_or_else(|| format!("the environment variable {name} (used in config.toml) is not set"))?;
+
+        result.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    result.push_str(rest);
+
+    Ok(result)
+}
+
 /// The time of each stage of a piece of work: `lap` names the stage that just ended, and `Display` is "stage 12 ms, stage 3 ms".
 pub struct Laps {
     last: std::time::Instant,
@@ -125,6 +146,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn environment_variables_in_values() {
+        let lookup = |name: &str| (name == "TOKEN").then(|| "s3cret".to_string());
+        assert_eq!(expand("Bearer ${TOKEN}", &lookup).unwrap(), "Bearer s3cret");
+        assert_eq!(expand("${TOKEN}${TOKEN}", &lookup).unwrap(), "s3crets3cret");
+        assert_eq!(expand("no variables, a $ is fine", &lookup).unwrap(), "no variables, a $ is fine");
+        assert!(expand("${OTHER}", &lookup).unwrap_err().to_string().contains("OTHER"));
+        assert!(expand("${TOKEN", &lookup).is_err());
+    }
 
     #[test]
     fn converts_between_the_kana() {

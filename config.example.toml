@@ -1,8 +1,8 @@
 # okazuri-search-api config template.
 #
 # What the server does is switched here. The Japanese to romaji conversion (GET /romaji, and the romaji of every
-# search query and title) has no switch: it is always on. [search], [magazine], [magazine.prefetch] and [cron] are off until they
-# are asked for with enabled = true.
+# search query and title) has no switch: it is always on. [search], [magazine] and [magazine.prefetch] are off until they are
+# asked for with enabled = true.
 #
 # Copy this to config.toml (gitignored) and change what you need. Every key is optional: the
 # values below are the defaults, and a missing config.toml is the same as an empty one.
@@ -140,38 +140,6 @@ round_interval_minutes = 60
 # `all`: every line that talks of a query has it, the timings too. Set when the file is read.
 [log]
 queries = "errors"
-
-# Scheduled HTTP requests: the server calls a URL on a schedule, so a job that has to be run from this
-# machine needs no crontab and curl next to it. Off unless enabled = true; while it is off, the jobs
-# below are not even checked. A mistake in this section stops the start with a message that names the job.
-[cron]
-enabled = false
-# The clock the schedules are read on: "+09:00", "-05:30" or "UTC".
-utc_offset = "UTC"
-
-# One [[cron.jobs]] for each request. Only name, schedule and url are required.
-#
-#   name          shown in the log; different for each job
-#   schedule      minute hour day-of-month month day-of-week, like crontab: "*", "5", "1-5", "*/15",
-#                 "10-30/5", "0,30"; month and weekday can be names ("jan", "mon-fri"). When both the day of
-#                 the month and the weekday are given, either of them is enough (as in cron).
-#   url           http:// or https://
-#   method        default "GET"
-#   headers       ${NAME} in a value is the environment variable NAME, so that a secret is not written here
-#   body          the request body (a string)
-#   timeout_secs  default 30. A job that is still running when its next time comes is skipped.
-#   enabled       default true
-#
-# [[cron.jobs]]
-# name = "okazuri-fetch-magazines"
-# schedule = "*/10 * * * *"
-# method = "POST"
-# url = "https://okazuri-bot.example.workers.dev/internal/fetch-magazines"
-# timeout_secs = 150
-#
-# [cron.jobs.headers]
-# Authorization = "Bearer ${CRON_SECRET}"
-# Content-Type = "application/json"
 
 # Reading the whole list of the sites that have one (docs/SEARCH.md, "Crawling"). The searches stay; the prefetch asks only the sites
 # the crawl has no list for.

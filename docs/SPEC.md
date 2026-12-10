@@ -1,6 +1,6 @@
 # okazuri-search-api 仕様
 
-[オカズリBOT](https://github.com/NaeCqde/okazuri_bot) のための検索サーバー。1 つの実行ファイルに、日本語→ローマ字変換、雑誌・作品の検索、Cloudflare D1 の写し、事前検索、定期リクエスト(cron)が入っている。
+[オカズリBOT](https://github.com/NaeCqde/okazuri_bot) のための検索サーバー。1 つの実行ファイルに、日本語→ローマ字変換、雑誌・作品の検索、Cloudflare D1 の写し、事前検索が入っている。
 仕様を変えたときは、このファイルも必ず更新する。細部は `docs/` にある:
 
 | 文書 | 内容 |
@@ -8,7 +8,7 @@
 | `docs/API.md` | HTTP の API(パラメーター、応答の形、状態コード) |
 | `docs/SEARCH.md` | 検索エンジン(リクエストがしたこと、照合、サイト、2 つのデータベース、D1 の写し、事前検索) |
 | `docs/ALGORITHM.md` | ローマ字の作り方(cutlet を元にした規則と、足した規則) |
-| `docs/DEPLOY.md` | サーバーでの動かし方(systemd、cron、リバースプロキシ、Docker) |
+| `docs/DEPLOY.md` | サーバーでの動かし方(systemd、リバースプロキシ、Docker) |
 
 ## 構成
 
@@ -21,7 +21,7 @@
 | `store.rs`, `entity/` | `search.db`(SeaORM / SQLite)。作品、掲載、検索の記録 |
 | `mirror.rs`, `d1.rs` | D1 の雑誌のテーブルの写し(`d1-mirror.db`)と、Cloudflare の API |
 | `prefetch.rs` | 写しにある雑誌の号を、あらかじめ検索する |
-| `cron.rs` | 決めた時刻に HTTP リクエストを送る |
+| `schedule.rs` | 決めた時刻に一覧を読み直すための、時刻と 5 つの欄のスケジュール |
 | `romanizer.rs`, `romaji.rs`, `tokenizer.rs`, `utils.rs` | 日本語→ローマ字(lindera + UniDic を実行ファイルに内蔵) |
 
 ## 機能とエンドポイント
@@ -57,7 +57,7 @@ okazuri-search-api convert "文"...       ローマ字を表示。文がなけ�
 
 ## 設定(`config.toml`、カレントディレクトリ)
 
-`[server]`(`host` 既定 `127.0.0.1`、`port` 既定 8000)、`[search]`(`enabled`、`db_path`、`ttl_hours` 720、`max_query_chars` 300、`timeout_secs`、`min_delay_ms`、`max_results_per_site`、`max_results` 100、`disabled_sites`)、`[search.site_origins]`(サイト名 → `http://` または `https://` のオリジン。ドメイン移転時に再ビルドせず設定変更と再起動だけで検索結果・ライブ検索・クロール・verify・`/okazuri/title`・`/okazuri/sites`・Cloudflare クッキー・データセット出力のオリジンを差し替える。URL 認識は新旧両ドメインを受理し、起動時に未登録サイト名や不正なオリジンを拒否する)、`[search.score]`(検索のスコアに掛ける数。`starts` 2.0(タイトルの語の頭)、`joined` 4.0(並んだ区切りが 1 語になるもの)、`author` 16.0(`[...]` の作者)、`own_spelling` 1.5(打った綴り)、`translation` 0.5(訳の作品)、`most_joined` 4(1 語に繋ぐ区切りの数)。既定は今までと同じで、節がなければ動きは変わらない)、`[search.related]`(クエリが保存済みの作品のタイトルそのもののとき、その作品のタグをほぼ全部持つ作品を、そのタイトルの作品のすぐ後ろに置く。`enabled` `true`、`percent` 80(その作品のタグの重さのうち、持っていなければならない割合)、`most` 100(タグで読む作品の数の上限)。並びは、その作品とタグを多く共有するものから。同じ数なら、珍しいタグを共有しているもの(索引での出現数が少ないタグほど重い)を先にし、最後に重さの割合。クエリ自身が見つける作品は関連作品にせず、その順位のまま出すので、offset のページ送りで重複も抜けも出ない)、`[cloudflare]`(`enabled`、`api`、`cache_minutes` 30。チャレンジの向こうのサイトを読むための、クッキー・User-Agent・proxy を返すサーバー。サイトごとの問い合わせは同時に走り、1 つのサイトの挑戦が他のサイトを待たせない)、`[magazine]`(Cloudflare の D1 の写し。`api_token` は環境変数 `CLOUDFLARE_API_TOKEN`。事前検索は `[magazine.prefetch]`)、`[cron]`(`[[cron.jobs]]`、値の `${NAME}` は環境変数)、`[romaji]`(`max_query_chars`、`[romaji.exceptions]`)。
+`[server]`(`host` 既定 `127.0.0.1`、`port` 既定 8000)、`[search]`(`enabled`、`db_path`、`ttl_hours` 720、`max_query_chars` 300、`timeout_secs`、`min_delay_ms`、`max_results_per_site`、`max_results` 100、`disabled_sites`)、`[search.site_origins]`(サイト名 → `http://` または `https://` のオリジン。ドメイン移転時に再ビルドせず設定変更と再起動だけで検索結果・ライブ検索・クロール・verify・`/okazuri/title`・`/okazuri/sites`・Cloudflare クッキー・データセット出力のオリジンを差し替える。URL 認識は新旧両ドメインを受理し、起動時に未登録サイト名や不正なオリジンを拒否する)、`[search.score]`(検索のスコアに掛ける数。`starts` 2.0(タイトルの語の頭)、`joined` 4.0(並んだ区切りが 1 語になるもの)、`author` 16.0(`[...]` の作者)、`own_spelling` 1.5(打った綴り)、`translation` 0.5(訳の作品)、`most_joined` 4(1 語に繋ぐ区切りの数)。既定は今までと同じで、節がなければ動きは変わらない)、`[search.related]`(クエリが保存済みの作品のタイトルそのもののとき、その作品のタグをほぼ全部持つ作品を、そのタイトルの作品のすぐ後ろに置く。`enabled` `true`、`percent` 80(その作品のタグの重さのうち、持っていなければならない割合)、`most` 100(タグで読む作品の数の上限)。並びは、その作品とタグを多く共有するものから。同じ数なら、珍しいタグを共有しているもの(索引での出現数が少ないタグほど重い)を先にし、最後に重さの割合。クエリ自身が見つける作品は関連作品にせず、その順位のまま出すので、offset のページ送りで重複も抜けも出ない)、`[cloudflare]`(`enabled`、`api`、`cache_minutes` 30。チャレンジの向こうのサイトを読むための、クッキー・User-Agent・proxy を返すサーバー。サイトごとの問い合わせは同時に走り、1 つのサイトの挑戦が他のサイトを待たせない)、`[magazine]`(Cloudflare の D1 の写し。`api_token` は環境変数 `CLOUDFLARE_API_TOKEN`。事前検索は `[magazine.prefetch]`)、`[romaji]`(`max_query_chars`、`[romaji.exceptions]`)。
 
 ## 全件読み直し(`rewalk` コマンド)
 
@@ -93,13 +93,9 @@ okazuri-search-api convert "文"...       ローマ字を表示。文がなけ�
 - `d1-mirror.db`: Worker の D1 の雑誌のテーブルの写し。サーバーが最新に保つ。
 - どちらも、なければ作る。
 
-## cron
-
-`[[cron.jobs]]` ごとに、決めた時刻に HTTP リクエストを送る(外部サービス、たとえば Worker の `/internal/fetch-magazines` を起こすため)。実行中に次の時刻が来たジョブは飛ばす。`url` は `http://` か `https://`。
-
 ## セキュリティ上の注意
 
 - 既定は `127.0.0.1`。外に出すときはリバースプロキシを前に置く。認証はない。
 - `live=force` のリクエストは、外部サイトへの問い合わせを起こす。サイト(Google Translate を含む)ごとの最小間隔とクエリの長さの上限がある。公開するときは、前段でレート制限を付けること。
-- `CLOUDFLARE_API_TOKEN` と cron のヘッダー(`CRON_SECRET` など)は環境変数だけに置き、`config.toml` に書かない(`config.toml` は `.gitignore`)。
+- `CLOUDFLARE_API_TOKEN` は環境変数だけに置き、`config.toml` に書かない(`config.toml` は `.gitignore`)。
 - サイトの応答の本文は、`read_to_vec` の上限で読み、リンクは各サイトの正規表現に合うものだけ作品として保存する。
