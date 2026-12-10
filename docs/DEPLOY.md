@@ -145,3 +145,30 @@ ENTRYPOINT ["/okazuri-search-api", "serve", "--host", "0.0.0.0"]
 
 コンテナの中では `--host 0.0.0.0` が必要です。前に置いたものが守ってくれない限り、ポートは `127.0.0.1` にだけ公開してください
 (`-p 127.0.0.1:8000:8000`)。
+
+## Cloudflare のチャレンジの向こうのサイト(`[cloudflare]`)
+
+`Support::Cloudflare` のサイト(IMHentai、HentaiOMG、HentaiCore、NukiBooks など)は、`[cloudflare]` を入れないと
+「challenge で止まる」として読まれません。読むには、そのサイトをブラウザで通して cookie を返すサーバーを自分の側に置きます。
+
+```sh
+git clone https://github.com/NaeCqde/cloudflare-solver && cd cloudflare-solver
+docker build -t cloudflare-solver .
+docker run -d --name cloudflare-solver --restart unless-stopped \
+  -p 127.0.0.1:8140:8140 -v solver-profile:/data --shm-size=1g cloudflare-solver
+```
+
+`https://github.com/NaeCqde/cloudflare-solver`(実 Chrome が challenge を通り、cookie・User-Agent・proxy を返す。
+`GET /?url=https://site`、`GET /health`)。
+
+```toml
+[cloudflare]
+enabled = true
+api = "http://cloudflare-solver:8140/"   # 同じ Docker ネットワークに繋いだ場合。ホストなら http://127.0.0.1:8140/
+cache_minutes = 30
+```
+
+- サーバーがコンテナの中なら、solver を同じネットワークに繋ぐと `127.0.0.1` を経由せずに届きます
+  (`docker network connect okazuri-api_default cloudflare-solver`)。ホストのポートは公開しないでください。
+- どのサイトが通るかは `okazuri-search-api cloudflare-check --config config.toml` が 1 行ずつ言います(索引を開くので、
+  `serve` を止めてから)。`blocked by a Cloudflare challenge` のサイトは、cookie ではなく TLS の指紋まで見られている可能性があります。
