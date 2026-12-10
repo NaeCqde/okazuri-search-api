@@ -109,7 +109,7 @@ GET /romaji?q=<text>[&loanwords=romaji|english]   the romaji as text/plain\n\
 GET /okazuri/search?q=<words>[&live=off|diff|force][&limit=n]\n\
                                                      the works whose title has all the words ([search])\n\
 GET /okazuri/sites                                   the sites                          ([search])\n\
-GET /health                                          ok";
+GET /health                                          {\"code\": 200, \"message\": \"ok\", \"timestamp\": ...}";
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -667,6 +667,44 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
         mirror_path: (!lean && (config.magazine.enabled || config.magazine.mirror_path.exists())).then(|| config.magazine.mirror_path.clone()),
     });
 
+    // checked before listening: a site that is not known, a shard that is wrong, or a worker without host/token stops the server before it binds
+    let (crawler, verifier) = if let (true, Some(engine)) = (background.crawl, engine.clone()) {
+        let mut crawler = Crawler::new(engine.clone(), config.crawl.clone())?;
+        let mut verifier = if background.verify { Some(Verifier::new(engine.clone(), config.crawl.verify.clone(), &config.crawl.disabled_sites)?) } else { None };
+
+        if let Some(hub) = &hub {
+            crawler = crawler
+                .with_hub(hub.clone(), config.distribute.job_pages, config.distribute.job_seconds)
+                .with_probe_sites(verifier.as_ref().map(|verifier| verifier.site_names()).unwrap_or_default());
+            verifier = verifier.map(|verifier| verifier.with_hub(hub.clone()));
+        }
+        if config.distribute.role == "worker" {
+            if config.distribute.host.is_empty() || config.distribute.token.is_empty() {
+                return Err("[distribute] role = \"worker\" needs host and token".into());
+            }
+            crawler = crawler.with_remote(crate::dist::Remote::new(&config.distribute));
+        }
+
+        (Some(Arc::new(crawler)), verifier)
+    } else if let (true, Some(engine)) = (background.verify, engine.clone()) {
+        let mut verifier = Verifier::new(engine.clone(), config.crawl.verify.clone(), &config.crawl.disabled_sites)?;
+        if let Some(hub) = &hub {
+            verifier = verifier.with_hub(hub.clone());
+        }
+        let crawler = if config.distribute.role == "worker" {
+            if config.distribute.host.is_empty() || config.distribute.token.is_empty() {
+                return Err("[distribute] role = \"worker\" needs host and token".into());
+            }
+            Some(Arc::new(Crawler::new(engine.clone(), config.crawl.clone())?))
+        } else {
+            None
+        };
+
+        (crawler, Some(verifier))
+    } else {
+        (None, None)
+    };
+
     // an IPv6 address has to be in brackets
     let address = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     let listener = TcpListener::bind(&address)
@@ -701,51 +739,24 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
 
         tasks.push(tokio::spawn(sync_loop(d1, config.magazine.mirror_path.clone(), interval, wake.clone())));
     }
-    if let (true, Some(engine)) = (background.crawl, engine.clone()) {
-        // checked here, with the engine: a site that is not known or a shard that is wrong stops the server before it listens
-        let mut crawler = Crawler::new(engine.clone(), config.crawl.clone())?;
-        let mut verifier = if background.verify { Some(Verifier::new(engine.clone(), config.crawl.verify.clone(), &config.crawl.disabled_sites)?) } else { None };
-
-        if let Some(hub) = &hub {
-            crawler = crawler
-                .with_hub(hub.clone(), config.distribute.job_pages, config.distribute.job_seconds)
-                .with_probe_sites(verifier.as_ref().map(|verifier| verifier.site_names()).unwrap_or_default());
-            verifier = verifier.map(|verifier| verifier.with_hub(hub.clone()));
-        }
-        if config.distribute.role == "worker" {
-            crawler = crawler.with_remote(crate::dist::Remote::new(&config.distribute));
-        }
-        let crawler = Arc::new(crawler);
-
+    if let (Some(crawler), Some(engine)) = (crawler, engine.clone()) {
         if config.distribute.role == "worker" {
             // the pages are read for the host: no walk of its own, no verification
             let verified = verifier.as_ref().map(|verifier| verifier.site_names()).unwrap_or_default();
-            if config.distribute.host.is_empty() || config.distribute.token.is_empty() {
-                return Err("[distribute] role = \"worker\" needs host and token".into());
-            }
-            tasks.push(tokio::spawn(crate::dist::work(engine.clone(), crawler, config.distribute.clone(), verified)));
+            tasks.push(tokio::spawn(crate::dist::work(engine, crawler, config.distribute.clone(), verified)));
         } else {
             // the host reads pages too (as one of the workers)
             if let Some(hub) = &hub {
                 let verified = verifier.as_ref().map(|verifier| verifier.site_names()).unwrap_or_default();
-                tasks.push(tokio::spawn(crate::dist::work_local(hub.clone(), engine.clone(), crawler.clone(), verified)));
+                tasks.push(tokio::spawn(crate::dist::work_local(hub.clone(), engine, crawler.clone(), verified)));
             }
             tasks.push(tokio::spawn(crawler.run()));
             if let Some(verifier) = verifier {
                 tasks.push(tokio::spawn(Arc::new(verifier).run()));
             }
         }
-    } else if let (true, Some(engine)) = (background.verify, engine.clone()) {
-        let mut verifier = Verifier::new(engine.clone(), config.crawl.verify.clone(), &config.crawl.disabled_sites)?;
-        if let Some(hub) = &hub {
-            verifier = verifier.with_hub(hub.clone());
-        }
-        if config.distribute.role == "worker" {
-            let crawler = Arc::new(Crawler::new(engine.clone(), config.crawl.clone())?);
-            tasks.push(tokio::spawn(crate::dist::work(engine, crawler, config.distribute.clone(), verifier.site_names())));
-        } else {
-            tasks.push(tokio::spawn(Arc::new(verifier).run()));
-        }
+    } else if let Some(verifier) = verifier {
+        tasks.push(tokio::spawn(Arc::new(verifier).run()));
     }
     if let (true, Some(engine)) = (background.fill, engine.clone()) {
         tasks.push(tokio::spawn(Arc::new(TitleTranslator::new(engine, config.translation.fill.clone())).run()));

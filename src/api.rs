@@ -7,7 +7,7 @@
 //! - `GET /hitomila/translate?q=` (`[search] enabled`): Japanese to English or English to Japanese, from the titles of Hitomi.La, as JSON.
 //! - `GET /google/translate?q=` (`[search] enabled`): the same, from Google Translate.
 //! - `GET /auto/translate?q=` (`[search] enabled`): from Hitomi.La, and from Google Translate when Hitomi.La fails or has nothing.
-//! - `GET /health`: `ok`.
+//! - `GET /health`: `{"code": 200, "message": "ok", "timestamp": ...}`.
 //!
 //! A function that is off has no route, so it answers 404. A bad request is a 422 with
 //! `{"detail": "..."}`, as the FastAPI server this started from answered.
@@ -622,8 +622,25 @@ async fn sites(State(state): State<Arc<AppState>>) -> Response {
     json(StatusCode::OK, &engine.sites_info(&state.crawling, &done))
 }
 
-async fn health() -> Response {
-    plain_text(StatusCode::OK, "ok".to_string())
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    let ready = match &state.mirror_path {
+        Some(path) => tokio::fs::try_exists(path).await.unwrap_or(false),
+        None => true,
+    };
+    let (status, message) = if ready {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+    };
+
+    json(
+        status,
+        &serde_json::json!({
+            "code": status.as_u16(),
+            "message": message,
+            "timestamp": crate::utils::unix_now(),
+        }),
+    )
 }
 
 const JSON_UTF8: &str = "application/json; charset=utf-8";
@@ -755,14 +772,67 @@ mod tests {
     #[tokio::test]
     async fn the_routes_are_under_api_v1_too() {
         assert_eq!(get_path("/api/v1/romaji?q=a").await, get_path("/romaji?q=a").await);
-        assert_eq!(get_path("/api/v1/health").await.2, "ok");
+        let before = crate::utils::unix_now();
+        let (status, content_type, body) = get_path("/api/v1/health").await;
+        let after = crate::utils::unix_now();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type, "application/json; charset=utf-8");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["code"], 200);
+        assert_eq!(value["message"], "ok");
+        let ts = value["timestamp"].as_i64().unwrap();
+        assert!((before..=after).contains(&ts), "{ts} not in {before}..={after}");
         assert_eq!(get_path("/api/v1/nothing").await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn health_and_unknown_paths() {
-        assert_eq!(get_path("/health").await, (StatusCode::OK, "text/plain; charset=utf-8".into(), "ok".into()));
+        let before = crate::utils::unix_now();
+        let (status, content_type, body) = get_path("/health").await;
+        let after = crate::utils::unix_now();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type, "application/json; charset=utf-8");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let obj = value.as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert_eq!(obj["code"], 200);
+        assert_eq!(obj["message"], "ok");
+        let ts = obj["timestamp"].as_i64().unwrap();
+        assert!((before..=after).contains(&ts), "{ts} not in {before}..={after}");
         assert_eq!(get_path("/nothing").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn health_is_503_until_the_magazine_mirror_exists() {
+        let dir = std::env::temp_dir().join(format!("okazuri-health-test-{}", crate::utils::unix_now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("d1-mirror.db");
+        let state = Arc::new(AppState {
+            lean: false,
+            hub: None,
+            romanizer: romanizer_state().romanizer.clone(),
+            max_query_chars: 300,
+            search: None,
+            mirror_path: Some(path.clone()),
+            crawling: Default::default(),
+        });
+
+        let (status, content_type, body) = get_from(state.clone(), "/api/v1/health").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(content_type, "application/json; charset=utf-8");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["code"], 503);
+        assert_eq!(value["message"], "not ready");
+        assert!(value["timestamp"].as_i64().is_some());
+
+        std::fs::write(&path, b"").unwrap();
+        let (status, _, body) = get_from(state, "/api/v1/health").await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status, StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["code"], 200);
+        assert_eq!(value["message"], "ok");
     }
 
     #[tokio::test]

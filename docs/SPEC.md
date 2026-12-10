@@ -30,7 +30,7 @@
 
 | パス | 機能 | 内容 |
 |---|---|---|
-| `GET /health` | 常にオン | 本文 `ok`(`text/plain; charset=utf-8`) |
+| `GET /health` | 常にオン | 準備完了時は `200` と `{"code": 200, "message": "ok", "timestamp": <UNIX秒>}`(`application/json; charset=utf-8`)。`[magazine]` がオンでコピー未作成の間は `503` と `{"code": 503, "message": "not ready", "timestamp": <UNIX秒>}` |
 | `GET /romaji?q=&loanwords=` | 常にオン | 日本語をローマ字にして返す。`q` は 1〜`[romaji] max_query_chars`(300)文字。`loanwords` は `romaji`(既定)か `english` |
 | `GET /okazuri/search?q=&live=&limit=` | `[search]`(既定オフ) | 各サイトの検索で作品(タイトルと作品ページの path)を集めて保存し、ローマ字にしたクエリの語をすべて含むタイトルの作品を返す |
 | `GET /okazuri/sites` | `[search]` | 対象サイトの一覧と、それぞれが今検索されるか |
