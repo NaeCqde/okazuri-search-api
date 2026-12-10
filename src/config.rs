@@ -19,7 +19,6 @@ pub struct Config {
     pub crawl: CrawlConfig,
     pub distribute: DistributeConfig,
     pub cloudflare: CloudflareConfig,
-    pub cron: CronConfig,
     pub log: LogConfig,
 }
 
@@ -375,7 +374,7 @@ impl Default for DistributeConfig {
 #[serde(default)]
 pub struct CrawlConfig {
     pub enabled: bool,
-    /// When the newest works are read again, once the whole list was read (five fields, as in `[cron]`; the clock is `utc_offset`).
+    /// When the newest works are read again, once the whole list was read (five fields, `schedule.rs`; the clock is `utc_offset`).
     pub schedule: String,
     pub utc_offset: String,
     /// The sites to crawl, by name; empty is every site that can be.
@@ -464,54 +463,6 @@ impl Default for VerifyConfig {
     }
 }
 
-/// Scheduled HTTP requests (`cron.rs`). Off unless `enabled` is true.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct CronConfig {
-    pub enabled: bool,
-    /// The clock the schedules are read on: `+09:00`, `-05:30`, `UTC`.
-    pub utc_offset: String,
-    pub jobs: Vec<JobConfig>,
-}
-
-impl Default for CronConfig {
-    fn default() -> Self {
-        Self { enabled: false, utc_offset: "UTC".to_string(), jobs: Vec::new() }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct JobConfig {
-    /// Names the job in the log and in errors. Has to be different for each job.
-    pub name: String,
-    /// `minute hour day-of-month month day-of-week`
-    pub schedule: String,
-    pub url: String,
-    #[serde(default = "default_method")]
-    pub method: String,
-    /// `${NAME}` in a value is the environment variable NAME.
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
-    #[serde(default)]
-    pub body: Option<String>,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-fn default_method() -> String {
-    "GET".to_string()
-}
-
-fn default_timeout_secs() -> u64 {
-    30
-}
-
-fn default_true() -> bool {
-    true
-}
-
 /// `config.toml` in the current directory, and only there.
 pub fn default_path() -> PathBuf {
     PathBuf::from("config.toml")
@@ -570,9 +521,6 @@ mod tests {
         assert_eq!(config.server.port, 8000);
         assert_eq!(config.romaji.max_query_chars, 300);
         assert!(config.romaji.exceptions.is_empty());
-        // the cron is off until it is asked for
-        assert!(!config.cron.enabled);
-        assert!(config.cron.jobs.is_empty());
         // the search engine and what feeds it are off
         assert!(!config.search.enabled && !config.magazine.enabled && !config.magazine.prefetch.enabled);
         assert_eq!(config.magazine.tables, ["magazines", "numbers", "authors", "works"]);
@@ -633,33 +581,6 @@ mod tests {
 
         assert_eq!((config.crawl.watch_seconds, config.crawl.gap_check, config.crawl.gap_reread_max_pages, config.crawl.gap_budget_pages, config.crawl.id_gap_per_cycle), (0, false, 3, 50, 5));
         assert!(config.crawl.id_gap_sites.is_empty());
-    }
-
-    #[test]
-    fn a_job_has_defaults_for_what_is_left_out() {
-        let config: Config = toml::from_str(
-            "[cron]
-enabled = true
-
-[[cron.jobs]]
-name = \"a\"
-schedule = \"* * * * *\"
-url = \"http://x\"
-",
-        )
-        .unwrap();
-        let job = &config.cron.jobs[0];
-        assert!(config.cron.enabled);
-        assert_eq!((job.method.as_str(), job.timeout_secs, job.enabled), ("GET", 30, true));
-        assert!(job.headers.is_empty() && job.body.is_none());
-    }
-
-    #[test]
-    fn a_job_needs_a_name_a_schedule_and_a_url() {
-        assert!(toml::from_str::<Config>("[[cron.jobs]]
-name = \"a\"
-url = \"http://x\"
-").is_err());
     }
 
     #[test]
