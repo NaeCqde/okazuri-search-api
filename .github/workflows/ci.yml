@@ -62,60 +62,8 @@ env:
     OKAZURI_SEARCH_API_NO_COPY: 1
 
 jobs:
-    # A push to main is, as a rule, the merge of a pull request that has already been built. When the tree of the merged commit is
-    # the very tree that the pull request run built (every platform recorded it in TREE-<platform>), that run's files are used and
-    # nothing is built again; any other case (main moved on, a direct push, a build missing or expired) builds as usual.
-    reuse:
-        name: Reuse the pull request build
-        runs-on: ubuntu-24.04
-        permissions:
-            contents: read
-            actions: read
-            pull-requests: read
-        outputs:
-            reuse: ${{ steps.find.outputs.reuse }}
-        steps:
-            - uses: actions/checkout@v4
-              if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-              with:
-                  persist-credentials: false
-            - name: Find the build of the pull request
-              id: find
-              if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-              env:
-                  GH_TOKEN: ${{ github.token }}
-              run: |
-                  head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].head.sha // empty')
-                  [ -n "$head" ] || { echo "no pull request: build"; exit 0; }
-                  run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event pull_request --commit "$head" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-                  [ -n "$run" ] || { echo "no successful run of the pull request: build"; exit 0; }
-                  # only a run of a branch of this repository: the files of a fork's run are built by code that nobody here has trusted
-                  [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '.head_repository.full_name')" = "$GITHUB_REPOSITORY" ] || { echo "the pull request run is from a fork: build"; exit 0; }
-                  mkdir dl reuse
-                  gh run download "$run" --repo "$GITHUB_REPOSITORY" --pattern 'okazuri-search-api-*' --dir dl || { echo "download failed: build"; exit 0; }
-                  mine=$(git rev-parse 'HEAD^{tree}')
-                  n=0
-                  for f in dl/*/TREE-*; do
-                    [ -f "$f" ] && [ "$(cat "$f")" = "$mine" ] || { echo "the tree differs from the pull request build: build"; exit 0; }
-                    n=$((n + 1))
-                  done
-                  # one per platform of the matrix below
-                  [ "$n" -eq 4 ] || { echo "$n platforms only: build"; exit 0; }
-                  mv dl/okazuri-search-api-*/* reuse/
-                  echo "reuse run $run (tree $mine)"
-                  echo "reuse=true" >> "$GITHUB_OUTPUT"
-            - uses: actions/upload-artifact@v4
-              if: steps.find.outputs.reuse == 'true'
-              with:
-                  name: okazuri-search-api-reused
-                  path: reuse/*
-                  if-no-files-found: error
-                  retention-days: 1
-
     test:
         name: Test - ${{ matrix.os }}
-        needs: [reuse]
-        if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' }}
         strategy:
             fail-fast: false
             matrix:
@@ -125,6 +73,8 @@ jobs:
             - uses: actions/checkout@v4
             - uses: dtolnay/rust-toolchain@stable
             - uses: Swatinem/rust-cache@v2
+              with:
+                  save-if: ${{ github.ref == 'refs/heads/main' }}  # only main writes the cache: every other branch of this repository restores what main saved
             - name: Test
               run: cargo test --locked
             - name: Build
@@ -133,8 +83,8 @@ jobs:
     # One build and archive per platform, after the tests passed.
     package:
         name: Build - ${{ matrix.platform.os-name }}
-        needs: [reuse, test]
-        if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && needs.test.result == 'success' }}
+        needs: [test]
+        if: ${{ !cancelled() && needs.test.result == 'success' }}
         strategy:
             fail-fast: false
             matrix:
@@ -170,6 +120,7 @@ jobs:
             - uses: Swatinem/rust-cache@v2
               with:
                   key: ${{ matrix.platform.os-name }}
+                  save-if: ${{ github.ref == 'refs/heads/main' }}  # only main writes the cache: every other branch of this repository restores what main saved
             # The dictionary is downloaded by a build script that runs on the runner itself. The only C code in the
             # program is the crypto of rustls (ring, for the HTTPS requests of the cron jobs), and `musl-gcc` from this
             # package compiles it for the musl target.
@@ -208,13 +159,13 @@ jobs:
                   retention-days: 1
 
     # After every platform has built (so that no two jobs race to create the same release).
-    # The macOS files are signed after the build (or after the pull request build was reused), and only for merged code: a push to main or
+    # The macOS files are signed after the build, and only for merged code: a push to main or
     # a version tag (pushes need write access). A pull request and other branches never enter the environment `signing`, which holds the
     # certificate (the owner's self-signed one: macOS keeps its permissions for the app across updates when the identity is fixed).
     sign:
         name: Sign the macOS files
-        needs: [reuse, package]
-        if: ${{ !cancelled() && (needs.reuse.outputs.reuse == 'true' || needs.package.result == 'success') && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        needs: [package]
+        if: ${{ !cancelled() && needs.package.result == 'success' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         runs-on: macos-latest
         environment: signing
         permissions:
@@ -285,8 +236,8 @@ jobs:
 
     release:
         name: Release
-        needs: [reuse, package, sign]
-        if: ${{ !cancelled() && needs.sign.result != 'failure' && (needs.reuse.outputs.reuse == 'true' || needs.package.result == 'success') }}
+        needs: [package, sign]
+        if: ${{ !cancelled() && needs.sign.result != 'failure' && needs.package.result == 'success' }}
         runs-on: ubuntu-24.04
         permissions:
             contents: write
