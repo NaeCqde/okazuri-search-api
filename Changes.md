@@ -1,16 +1,15 @@
 # 変更点
 
-最新の変更(`cloudflare: サイトごとの問い合わせを同時に走らせる`)の内容です。このファイルはコミットごとに書き換えます。
+最新の変更(`works の (website, path) の索引`)の内容です。このファイルはコミットごとに書き換えます。
 
 ## やったこと
 
-- `Solver::client_for`(`src/cloudflare.rs`)が、クッキーを保持する `kept` の mutex を持ったままサーバーに問い合わせていたのをやめました。冷えた状態では 6 サイト分の問い合わせが 1 本ずつ直列になり、サーバー側の `CONCURRENCY`(同時に挑戦できるタブ数)が活きていませんでした。
-- 問い合わせの前に一度ロックを取って保持を確かめ、無ければ**ロックを離してから**問い合わせ、答えを入れるときに取り直して二重に確かめます。同じサイトを同時に 2 つの要求が問い合わせた場合は、先に入ったほうのパスポートを残します(クッキーが入れ替わらない)。
-- `held()`(`src/cloudflare.rs`)を足して「まだ使えるパスポート」の判定を 1 箇所にまとめました。
-- テスト `the_holds_of_two_sites_are_asked_at_the_same_time`(`src/cloudflare.rs`)を足しました。300 ms 遅れて答えるサーバーに 2 サイトを同時に問い合わせ、2 つが重なって走り、550 ms 未満で終わることを確かめます。
-- `docs/SPEC.md` の `[cloudflare]` に「サイトごとの問い合わせは同時に走る」を書きました。
+- `works` に `CREATE INDEX IF NOT EXISTS works_website_path ON works (website, path) WHERE deleted = 0` を足しました(`SearchStore::create_tables`、`src/store.rs`)。検証(`verify.rs`)は 20 バッチごとに `counts_of`(`SELECT COUNT(*) … WHERE website = ? AND deleted = 0`、`src/store.rs`)で作品数を数え直し、サイトごとのタスクが**同時に**それを呼びます。索引が無いとこの数え上げはテーブル全体の走査になり、本番の DB(1,060,739 件)で **82 秒**かかりました。読み取りの接続は 4 本(`READERS`、`src/store.rs`)しかないので、数本の走査で全部ふさがり、検索は空き接続を 10 秒以上待ちました(`sqlx::pool::acquire … aquired_after_secs=9.725160533`)。
+- 索引は `due_checks`(`ORDER BY path`)の並びもそのまま使えるので、検証の 1 バッチの読み取りも速くなります。
+- テスト `the_count_of_the_works_of_a_site_does_not_read_the_whole_table`(`src/store.rs`)を足しました。`EXPLAIN QUERY PLAN` が `works_website_path` を使うことを確かめます。
 
 ## 変わらないこと
 
-- HTTP の口(`GET /?url=…`、`?fresh=1`)と、okazuri 側の `[cloudflare]` の設定項目は変わりません。
-- 保持の期限(`cache_minutes`)も、`forget()` の動きも変わりません。
+- 検索の意味(`live=off`、並び、上限、`has_more`)は変えません。索引を 1 本足しただけで、SQL もコードの流れもそのままです。
+- `works` への書き込みは索引の分だけ少し遅くなります(索引の大きさは約 1 件あたり数十バイト)。読み取りの接続数、`busy_timeout`、WAL の設定は変えません。
+- 背景の仕事(クロール、検証、翻訳の補充、先読み)の間隔と同時数は変えません。
