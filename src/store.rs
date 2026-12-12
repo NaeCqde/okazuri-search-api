@@ -432,6 +432,9 @@ impl SearchStore {
                 db.execute_unprepared(&format!("ALTER TABLE works ADD COLUMN {column} {kind}")).await?;
             }
         }
+        // the works of a site are counted, and taken in the order of their paths (the verification of the pages): without this index a count reads the whole
+        // table (about a minute for a million works), and the connection it holds for that while is one that a search then waits for
+        db.execute_unprepared("CREATE INDEX IF NOT EXISTS works_website_path ON works (website, path) WHERE deleted = 0").await?;
         // the ids that sites give their posts (WordPress): only the works that have one are in the index, so it stays small (about 25 MB for 900,000 works)
         db.execute_unprepared("CREATE INDEX IF NOT EXISTS works_site_id ON works (website, site_id) WHERE site_id IS NOT NULL").await?;
         db.execute_unprepared("DROP TRIGGER IF EXISTS works_queue_update").await?;
@@ -3584,6 +3587,31 @@ mod tests {
         let rows = crawl_read::Entity::find().filter(crawl_read::Column::Website.eq("A")).order_by_asc(crawl_read::Column::Page).all(&store.db).await.unwrap();
 
         rows.into_iter().map(|row| (row.page, row.job, row.lo_ms, row.hi_ms)).collect()
+    }
+
+    /// The count of the works of a site is asked by the verification at the start and then every 20 batches, for every site at once: without the index the
+    /// count is a scan of the whole table (82 s measured on the production database with 1,060,739 works), and the four connections of the readers are
+    /// all held by such scans, which is what a search waits for.
+    #[tokio::test]
+    async fn the_count_of_the_works_of_a_site_does_not_read_the_whole_table() {
+        let store = SearchStore::in_memory().await.unwrap();
+
+        let plan: Vec<String> = store
+            .reader
+            .query_all(Statement::from_string(
+                store.reader.get_database_backend(),
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM works WHERE website = 'A' AND deleted = 0",
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get::<String>("", "detail").unwrap())
+            .collect();
+
+        assert!(
+            plan.iter().any(|line| line.contains("works_website_path")),
+            "the count is answered by the index of the site: {plan:?}"
+        );
     }
 
     #[tokio::test]
