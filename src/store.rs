@@ -97,6 +97,9 @@ const MAX_CANDIDATES: u64 = 50_000;
 /// How many connections read the database for the searches. Eight: with four, every site's counting at once filled the pool and a search waited for a connection (`sqlx::pool::acquire ... acquired_after_secs=9.7`). The readers are read-only over one WAL file, so eight cost memory only.
 const READERS: u32 = 8;
 
+/// How many connections answer the saved-translation lookups of their own. A lookup that finds nothing reads the whole translations table (a `LIKE '%...%'`), which takes seconds; on its own two connections it never makes a search wait for one of them.
+const LOOKUPS: u32 = 2;
+
 
 /// The version of the keys and the indexes (`PRAGMA user_version`).
 const INDEX_VERSION: i64 = 2;
@@ -196,6 +199,8 @@ pub struct SearchStore {
     /// Read-only connections, several: a search does not wait for a write (or for the long read of the verification) of the one connection
     /// of `db` (the database is in WAL mode, so a read does not block a write either). The same connection as `db` for a database in memory.
     reader: DatabaseConnection,
+    /// Two more read-only connections, only for the saved-translation lookups (`translations_with`): their slow full-table scans stay off the searches' pool
+    lookup: DatabaseConnection,
     /// The most rows one search of the database reads (`[search] max_candidates`).
     max_candidates: std::sync::atomic::AtomicU64,
     /// The text index of the titles (`textindex.rs`), in the directory beside the database, and kept up to date from `index_queue`.
@@ -311,19 +316,32 @@ impl SearchStore {
             .max_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
-            .connect_with(options)
+            .connect_with(options.clone())
             .await?;
         let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
 
         Self::create_tables(&db).await?;
 
+        let has_file_readers = readers.is_some();
         let reader = match readers {
             Some(pool) => SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
             None => db.clone(),
         };
 
+        // an in-memory database has one image per connection, so the lookups share the writer's there and only a file gets their own two
+        let lookup = if has_file_readers {
+                let lookups = SqlitePoolOptions::new()
+                    .max_connections(LOOKUPS)
+                    .idle_timeout(None)
+                    .max_lifetime(None)
+                    .connect_lazy_with(options.create_if_missing(false).read_only(true));
+                SqlxSqliteConnector::from_sqlx_sqlite_pool(lookups)
+        } else {
+            db.clone()
+        };
+
         let text_kept = text.is_some();
-        let store = Self { db, reader, max_candidates: std::sync::atomic::AtomicU64::new(MAX_CANDIDATES), text, sync: tokio::sync::Mutex::new(()), tag_romaji: Default::default(), tag_keys: Default::default(), tag_keys_reading: Default::default(), kind_boost: std::sync::Mutex::new(KIND_BOOST), score: std::sync::Mutex::new(crate::textindex::Score::default()), related: std::sync::Mutex::new(crate::config::RelatedConfig::default()), index_on: text_kept };
+        let store = Self { db, reader, lookup, max_candidates: std::sync::atomic::AtomicU64::new(MAX_CANDIDATES), text, sync: tokio::sync::Mutex::new(()), tag_romaji: Default::default(), tag_keys: Default::default(), tag_keys_reading: Default::default(), kind_boost: std::sync::Mutex::new(KIND_BOOST), score: std::sync::Mutex::new(crate::textindex::Score::default()), related: std::sync::Mutex::new(crate::config::RelatedConfig::default()), index_on: text_kept };
         store.fill_text_index(dir.as_deref()).await?;
 
         Ok(store)
@@ -2122,7 +2140,7 @@ impl SearchStore {
             .filter(translation::Column::Source.eq(source))
             .order_by_desc(translation::Column::GalleryId)
             .limit(limit)
-            .all(&self.reader)
+            .all(&self.lookup)
             .await?)
     }
 
