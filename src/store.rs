@@ -437,6 +437,9 @@ impl SearchStore {
         db.execute_unprepared("CREATE INDEX IF NOT EXISTS works_website_path ON works (website, path) WHERE deleted = 0").await?;
         // the ids that sites give their posts (WordPress): only the works that have one are in the index, so it stays small (about 25 MB for 900,000 works)
         db.execute_unprepared("CREATE INDEX IF NOT EXISTS works_site_id ON works (website, site_id) WHERE site_id IS NOT NULL").await?;
+        // the saved English titles are looked up by their Japanese key (`english_titles`, called for every title that fills): without this
+        // index that lookup reads the whole translations table, and the connection it holds then makes a search wait for one
+        db.execute_unprepared("CREATE INDEX IF NOT EXISTS translations_japanese_key ON translations (japanese_key)").await?;
         db.execute_unprepared("DROP TRIGGER IF EXISTS works_queue_update").await?;
 
         // the text index is a directory beside the database (`textindex.rs`): the changes of the works are queued by three triggers, and the
