@@ -94,8 +94,8 @@ pub struct Sample {
 /// The most rows `find` reads: a word that is in nearly every title would read the whole table.
 const MAX_CANDIDATES: u64 = 50_000;
 
-/// How many connections read the database for the searches.
-const READERS: u32 = 4;
+/// How many connections read the database for the searches. Eight: with four, every site's counting at once filled the pool and a search waited for a connection (`sqlx::pool::acquire ... acquired_after_secs=9.7`). The readers are read-only over one WAL file, so eight cost memory only.
+const READERS: u32 = 8;
 
 
 /// The version of the keys and the indexes (`PRAGMA user_version`).
