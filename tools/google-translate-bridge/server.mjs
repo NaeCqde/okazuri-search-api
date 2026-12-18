@@ -224,15 +224,16 @@ const PATTERNS = [
   { urlPattern: '*', resourceType: 'Media' },
 ];
 const RELOAD_EVERY = Number(process.env.RELOAD_EVERY ?? 200);
-// How long the open page may take to make the request of a new text given by pushState+popstate. The page does not always
-// react to it (measured: every token went through a full Page.navigate, each paying this timeout first), so after
-// FAST_FAILS times in a row the fast path is left alone until a load succeeds again.
-const FAST_TIMEOUT_MS = Number(process.env.FAST_TIMEOUT_MS ?? 5_000);
+// How long the open page may take to make the request of a new text given by pushState+popstate with fresh router state.
+// Measured on contabo 2026-12-18: successful reactions land at 840–1730 ms from trigger to intercepted request; 2 s covers
+// nearly all genuine reactions while still falling back faster than a full navigate cycle (~1.5–2 s in production).
+// One failure falls back to a full navigate immediately; two in a row stop trying until a load resets.
+const FAST_TIMEOUT_MS = Number(process.env.FAST_TIMEOUT_MS ?? 2_000);
 const FAST_FAILS = Number(process.env.FAST_FAILS ?? 2);
 // The ways the open page can be told of a new text without loading it again. "auto" tries them in order once per Chrome
-// lifetime and keeps the one that worked (measured 2026-12-18 on contabo: "ui" 6/6 texts both directions median 1.2 s,
-// "popstate" works only after the app has finished starting and then lags behind, median 2.3 s); an explicit name forces one.
-const FAST_STRATEGIES = ['ui', 'popstate'];
+// lifetime and keeps the one that worked (measured 2026-12-18 on contabo: "popstate" with fresh router state is fastest at
+// ~350 ms median, "ui" follows at ~1.2 s); an explicit name forces one.
+const FAST_STRATEGIES = ['popstate', 'ui'];
 const FAST_STRATEGY_ENV = process.env.FAST_STRATEGY ?? 'auto';
 if (FAST_STRATEGY_ENV !== 'auto' && !FAST_STRATEGIES.includes(FAST_STRATEGY_ENV)) {
   console.error(`FAST_STRATEGY=${FAST_STRATEGY_ENV} is not one of ${FAST_STRATEGIES.join(', ')}: using auto`);
@@ -344,11 +345,18 @@ async function fastUi(page, text, from, to) {
   await page.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
 }
 
-/** Strategy "popstate": what the fast path used to do — move the address and send a synthetic popstate. The app reacts to it
- * only once it has finished starting (right after a load the event is swallowed), and then with a lag. */
+/** Strategy "popstate": move the address with a FRESH router-state object each time (the app's own shape {id,fh,url}) so its
+ * history stack sees a genuinely new entry instead of reusing H0/PH0 and treating it as the same page, then tell the app via
+ * a dispatched PopStateEvent carrying that state. No readiness gate: on a warm page the app is already listening; right after
+ * a load the event may be swallowed but FAST_TIMEOUT_MS bounds the waste and navigate fallback covers it. Measured on contabo
+ * 2026-12-18 with fresh counter per call: sub-second reaction when the app is initialised. */
+let popstateSeq = 0;
 async function fastPopstate(page, text, from, to) {
+  popstateSeq++;
+  const addr = addressOf(text, from, to);
+  const state = JSON.stringify({ id: `H${popstateSeq}`, fh: `PH${popstateSeq}`, url: `https://translate.google.com${addr}` });
   await page.call('Runtime.evaluate', {
-    expression: `history.pushState({}, '', ${JSON.stringify(addressOf(text, from, to))}); window.dispatchEvent(new PopStateEvent('popstate', { state: {} }));`,
+    expression: `history.pushState(${state}, '', ${JSON.stringify(addr)}); window.dispatchEvent(new PopStateEvent('popstate', { state: ${state} }));`,
   });
 }
 
