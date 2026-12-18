@@ -229,6 +229,16 @@ const RELOAD_EVERY = Number(process.env.RELOAD_EVERY ?? 200);
 // FAST_FAILS times in a row the fast path is left alone until a load succeeds again.
 const FAST_TIMEOUT_MS = Number(process.env.FAST_TIMEOUT_MS ?? 5_000);
 const FAST_FAILS = Number(process.env.FAST_FAILS ?? 2);
+// The ways the open page can be told of a new text without loading it again. "auto" tries them in order once per Chrome
+// lifetime and keeps the one that worked (measured 2026-12-18 on contabo: "ui" 6/6 texts both directions median 1.2 s,
+// "popstate" works only after the app has finished starting and then lags behind, median 2.3 s); an explicit name forces one.
+const FAST_STRATEGIES = ['ui', 'popstate'];
+const FAST_STRATEGY_ENV = process.env.FAST_STRATEGY ?? 'auto';
+if (FAST_STRATEGY_ENV !== 'auto' && !FAST_STRATEGIES.includes(FAST_STRATEGY_ENV)) {
+  console.error(`FAST_STRATEGY=${FAST_STRATEGY_ENV} is not one of ${FAST_STRATEGIES.join(', ')}: using auto`);
+}
+let fastStrategy = null; // the strategy that worked in this Chrome's life (auto uses it alone from now on)
+let triedStrategies = new Set();
 
 let waiting = null; // { text, resolve }
 let letThrough = false;
@@ -246,6 +256,9 @@ function resetState() {
   fastFails = 0;
   chosen = false;
   handlerSet = false;
+  // a new Chrome starts a new life for the fast path: the strategies are tried again from the first
+  fastStrategy = null;
+  triedStrategies = new Set();
 }
 
 async function setUp({ cdp, sessionId, call }) {
@@ -288,24 +301,88 @@ function expectRequest(text, timeoutMs) {
 
 const addressOf = (text, from, to) => `/?sl=${from}&tl=${to}&text=${encodeURIComponent(text)}&op=translate&hl=ja`;
 
-/** The request of the page for the text. The page that is open is told of the new text in its address (no load: some 0.1 s); a page
- * that is not open (or that failed) is loaded (some 1.5 s). */
+// The source box of the page: a textarea on the current version, a contenteditable box on older ones. Focusing it is part of
+// finding it, so the key events below land in the right place.
+const FIND_EDITOR = `(() => {
+  const ta = document.querySelector('textarea');
+  if (ta) { ta.focus(); return 'textarea'; }
+  const ce = document.querySelector('[contenteditable="true"], [contenteditable=""], [role="textbox"]');
+  if (ce) { ce.focus(); return 'contenteditable'; }
+  return null;
+})()`;
+
+/** Strategy "ui": tell the open page of the new text through its own controls. The address is moved with pushState and the
+ * page is told it became visible again; then the source box gets the text as if someone typed it (a React-safe value set plus an
+ * input event, or select-all plus insertText into a contenteditable box) and Enter is pressed with real key events. The app
+ * translates what is typed in the box, which is the request with the token for this text. Measured on contabo 2026-12-18:
+ * 6/6 texts in both directions, median 1.2 s from trigger to the intercepted request. */
+async function fastUi(page, text, from, to) {
+  await page.call('Runtime.evaluate', {
+    expression: `history.pushState({}, '', ${JSON.stringify(addressOf(text, from, to))}); Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true }); document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('focus'));`,
+  });
+  // right after a load the box may not exist yet: look for it for a moment before giving up to the full navigate below
+  let kind = null;
+  for (let i = 0; i < 10 && !kind; i++) {
+    const { result } = await page.call('Runtime.evaluate', { expression: FIND_EDITOR, returnByValue: true });
+    if (result?.value) kind = result.value;
+    else await sleep(200);
+  }
+  if (!kind) throw new Error('the source box was not found');
+
+  if (kind === 'textarea') {
+    // setting .value directly does not reach React's onChange: use the native setter and an input event
+    await page.call('Runtime.evaluate', {
+      expression: `(() => { const el = document.querySelector('textarea'); const set = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set; set.call(el, ${JSON.stringify(text)}); el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
+    });
+  } else {
+    await page.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65 });
+    await page.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65 });
+    await page.call('Input.insertText', { text });
+  }
+  await page.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+  await page.call('Input.dispatchKeyEvent', { type: 'char', key: 'Enter', code: 'Enter', text: '\r', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+  await page.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+}
+
+/** Strategy "popstate": what the fast path used to do — move the address and send a synthetic popstate. The app reacts to it
+ * only once it has finished starting (right after a load the event is swallowed), and then with a lag. */
+async function fastPopstate(page, text, from, to) {
+  await page.call('Runtime.evaluate', {
+    expression: `history.pushState({}, '', ${JSON.stringify(addressOf(text, from, to))}); window.dispatchEvent(new PopStateEvent('popstate', { state: {} }));`,
+  });
+}
+
+const FAST_TRIGGERS = { ui: fastUi, popstate: fastPopstate };
+
+/** The request of the page for the text. The page that is open is told of the new text without loading it again (some 1 s with
+ * the "ui" strategy); a page that is not open (or that failed) is loaded (some 1.5 s). */
 async function request(page, text, from, to) {
   if (warm && uses < RELOAD_EVERY && fastFails < FAST_FAILS) {
-    const taken = expectRequest(text, FAST_TIMEOUT_MS);
-    taken.catch(() => {});
-    await page.call('Runtime.evaluate', {
-      expression: `history.pushState({}, '', ${JSON.stringify(addressOf(text, from, to))}); window.dispatchEvent(new PopStateEvent('popstate', { state: {} }));`,
-    });
-    try {
-      const got = await taken;
-      uses++;
-      fastFails = 0;
-      return got;
-    } catch {
-      // The page did not react to pushState+popstate within FAST_TIMEOUT_MS. Count it (a load below does NOT reset this,
-      // or the counter could never reach FAST_FAILS) and stop trying the fast path after FAST_FAILS of them.
-      fastFails++;
+    // auto keeps using the strategy that worked in this Chrome's life; an explicit value forces that one every time;
+    // otherwise auto tries the untried strategies in order (once per Chrome lifetime)
+    let candidates;
+    if (fastStrategy) candidates = [fastStrategy];
+    else if (FAST_STRATEGIES.includes(FAST_STRATEGY_ENV)) candidates = [FAST_STRATEGY_ENV];
+    else candidates = FAST_STRATEGIES.filter((s) => !triedStrategies.has(s));
+
+    for (const strategy of candidates) {
+      const taken = expectRequest(text, FAST_TIMEOUT_MS);
+      taken.catch(() => {});
+      const t0 = Date.now();
+      triedStrategies.add(strategy);
+      try {
+        await FAST_TRIGGERS[strategy](page, text, from, to);
+        const got = await taken;
+        uses++;
+        fastFails = 0;
+        fastStrategy = strategy;
+        console.log(`[fast] ${strategy} ${Date.now() - t0}ms`);
+        return got;
+      } catch {
+        // The page did not react within FAST_TIMEOUT_MS. Count it (a load below does NOT reset this,
+        // or the counter could never reach FAST_FAILS) and stop trying the fast path after FAST_FAILS of them.
+        fastFails++;
+      }
     }
   }
 
