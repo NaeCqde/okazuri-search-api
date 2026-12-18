@@ -26,7 +26,7 @@ pub struct Verifier {
 }
 
 /// Every site that has a rule, by name. The legal sites (DLsite, FANZA) are left out: this program does not remove their works.
-const NAMES: &[&str] = &["RokuHentai", "HentaiEnvy", "Nya:Hentai", "momon:GA", "Sukebei", "AsmHentai", "HentaiEra", "Wnacg", "177Picyy", "R18Best", "JComic", "同人の森"];
+const NAMES: &[&str] = &["RokuHentai", "HentaiEnvy", "Nya:Hentai", "momon:GA", "Sukebei", "AsmHentai", "HentaiEra", "Wnacg", "177Picyy", "R18Best", "JComic", "同人の森", "IMHentai", "HentaiOMG", "NukiBooks", "HentaiCore"];
 
 impl Verifier {
     /// An unknown site, or one whose pages do not tell, is an error.

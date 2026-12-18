@@ -87,6 +87,11 @@ pub fn sources() -> Vec<(&'static str, Source)> {
         ("JComic", Source::Lists(JCOMIC_CATEGORIES.iter().map(|category| format!("https://jcomic.net/cat/{category}/{{n}}")).collect())),
         // the list stops after some 100 pages of 75, so it is cut by category, and read from both ends
         ("Sukebei", Source::Lists(sukebei_lists())),
+        // Cloudflare sites: WordPress REST API when available, otherwise paginated listing
+        ("IMHentai", Source::WordPress("https://imhentai.xxx/wp-json/wp/v2/posts?per_page=100&page={n}&orderby=date&order=desc&_fields=id,link,title,date,tags,class_list".to_string())),
+        ("HentaiOMG", Source::WordPress("https://hentaiomg.com/wp-json/wp/v2/posts?per_page=100&page={n}&orderby=date&order=desc&_fields=id,link,title,date,tags,class_list".to_string())),
+        ("NukiBooks", Source::WordPress("https://nukibooks.com/wp-json/wp/v2/posts?per_page=100&page={n}&orderby=date&order=desc&_fields=id,link,title,date,tags,class_list".to_string())),
+        ("HentaiCore", Source::WordPress("https://www.hentaicore.net/wp-json/wp/v2/posts?per_page=100&page={n}&orderby=date&order=desc&_fields=id,link,title,date,tags,class_list".to_string())),
     ]
 }
 
