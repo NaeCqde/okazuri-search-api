@@ -23,6 +23,7 @@
 //   HEADLESS      0 shows the window of Chrome (default 1)
 
 import { spawn, spawnSync } from 'node:child_process';
+import { rmSync } from 'node:fs';
 import http from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -98,8 +99,14 @@ class Cdp {
 }
 
 function startChrome() {
-  // a Chrome that a bridge before this one (or a crash) left on the profile would refuse this one: it is killed first
+  // a Chrome that a bridge before this one (or a crash) left on the profile would refuse this one: it is killed first.
+  // pkill only reaches processes of THIS container; the lock files of a dead one stay on the shared volume and make the new
+  // Chrome exit with 21 ("the profile appears to be in use by another Google Chrome process ... on another computer"), so they
+  // are removed as well (2026-12-17: recreating the container broke every token until they were).
   spawnSync('pkill', ['-9', '-f', '--', `--user-data-dir=${PROFILE}`]);
+  for (const lock of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    try { rmSync(`${PROFILE}/${lock}`, { force: true }); } catch { /* not there */ }
+  }
   return new Promise((resolveStart, reject) => {
     const proc = spawn(
       CHROME,
@@ -216,13 +223,18 @@ const PATTERNS = [
   { urlPattern: '*', resourceType: 'Font' },
   { urlPattern: '*', resourceType: 'Media' },
 ];
-const RELOAD_EVERY = 200;
-const FAST_TIMEOUT_MS = 5_000;
+const RELOAD_EVERY = Number(process.env.RELOAD_EVERY ?? 200);
+// How long the open page may take to make the request of a new text given by pushState+popstate. The page does not always
+// react to it (measured: every token went through a full Page.navigate, each paying this timeout first), so after
+// FAST_FAILS times in a row the fast path is left alone until a load succeeds again.
+const FAST_TIMEOUT_MS = Number(process.env.FAST_TIMEOUT_MS ?? 5_000);
+const FAST_FAILS = Number(process.env.FAST_FAILS ?? 2);
 
 let waiting = null; // { text, resolve }
 let letThrough = false;
 let warm = false; // the page is open, and the next text can be given to it without loading it again
 let uses = 0;
+let fastFails = 0;
 let chosen = false;
 let handlerSet = false;
 
@@ -231,6 +243,7 @@ function resetState() {
   letThrough = false;
   warm = false;
   uses = 0;
+  fastFails = 0;
   chosen = false;
   handlerSet = false;
 }
@@ -278,7 +291,7 @@ const addressOf = (text, from, to) => `/?sl=${from}&tl=${to}&text=${encodeURICom
 /** The request of the page for the text. The page that is open is told of the new text in its address (no load: some 0.1 s); a page
  * that is not open (or that failed) is loaded (some 1.5 s). */
 async function request(page, text, from, to) {
-  if (warm && uses < RELOAD_EVERY) {
+  if (warm && uses < RELOAD_EVERY && fastFails < FAST_FAILS) {
     const taken = expectRequest(text, FAST_TIMEOUT_MS);
     taken.catch(() => {});
     await page.call('Runtime.evaluate', {
@@ -287,9 +300,12 @@ async function request(page, text, from, to) {
     try {
       const got = await taken;
       uses++;
+      fastFails = 0;
       return got;
     } catch {
-      warm = false;
+      // The page did not react to pushState+popstate within FAST_TIMEOUT_MS. Count it (a load below does NOT reset this,
+      // or the counter could never reach FAST_FAILS) and stop trying the fast path after FAST_FAILS of them.
+      fastFails++;
     }
   }
 
