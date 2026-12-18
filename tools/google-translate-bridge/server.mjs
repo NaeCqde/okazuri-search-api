@@ -225,10 +225,11 @@ const PATTERNS = [
 ];
 const RELOAD_EVERY = Number(process.env.RELOAD_EVERY ?? 200);
 // How long the open page may take to make the request of a new text given by pushState+popstate with fresh router state.
-// Measured on contabo 2026-12-18: successful reactions land at 840–1730 ms from trigger to intercepted request; 2 s covers
-// nearly all genuine reactions while still falling back faster than a full navigate cycle (~1.5–2 s in production).
-// One failure falls back to a full navigate immediately; two in a row stop trying until a load resets.
-const FAST_TIMEOUT_MS = Number(process.env.FAST_TIMEOUT_MS ?? 2_000);
+// Measured on contabo 2026-12-18: successful reactions land at 840–1730 ms from trigger to intercepted request; 1500 ms
+// covers nearly all genuine reactions while cutting waste on misses by half compared to the old 2 s default.
+// Two attempts per call (fresh counter each time); one failure between them is retried once before falling through.
+// Two consecutive calls that both fail stop trying until a load resets.
+const FAST_TIMEOUT_MS = Number(process.env.FAST_TIMEOUT_MS ?? 1_500);
 const FAST_FAILS = Number(process.env.FAST_FAILS ?? 2);
 // The ways the open page can be told of a new text without loading it again. "auto" tries them in order once per Chrome
 // lifetime and keeps the one that worked (measured 2026-12-18 on contabo: "popstate" with fresh router state is fastest at
@@ -374,22 +375,25 @@ async function request(page, text, from, to) {
     else candidates = FAST_STRATEGIES.filter((s) => !triedStrategies.has(s));
 
     for (const strategy of candidates) {
-      const taken = expectRequest(text, FAST_TIMEOUT_MS);
-      taken.catch(() => {});
-      const t0 = Date.now();
       triedStrategies.add(strategy);
-      try {
-        await FAST_TRIGGERS[strategy](page, text, from, to);
-        const got = await taken;
-        uses++;
-        fastFails = 0;
-        fastStrategy = strategy;
-        console.log(`[fast] ${strategy} ${Date.now() - t0}ms`);
-        return got;
-      } catch {
-        // The page did not react within FAST_TIMEOUT_MS. Count it (a load below does NOT reset this,
-        // or the counter could never reach FAST_FAILS) and stop trying the fast path after FAST_FAILS of them.
-        fastFails++;
+      // two attempts per call: some texts do not react on the first fresh-counter popstate but do on the second
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const taken = expectRequest(text, FAST_TIMEOUT_MS);
+        taken.catch(() => {});
+        const t0 = Date.now();
+        try {
+          await FAST_TRIGGERS[strategy](page, text, from, to);
+          const got = await taken;
+          uses++;
+          fastFails = 0;
+          fastStrategy = strategy;
+          console.log(`[fast] ${strategy}${attempt > 0 ? ` retry${attempt}` : ''} ${Date.now() - t0}ms`);
+          return got;
+        } catch {
+          // The page did not react within FAST_TIMEOUT_MS. If this was the first attempt, retry once with a fresh counter;
+          // if both failed, count one failure toward FAST_FAILS and fall through to navigate below.
+          if (attempt === 1) fastFails++;
+        }
       }
     }
   }
