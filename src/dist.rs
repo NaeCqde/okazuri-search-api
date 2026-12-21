@@ -531,6 +531,8 @@ pub(crate) async fn probe(engine: &Arc<Engine>, site: &str, paths: Vec<String>, 
             Ok(None) => log::debug!("dist {site}: page {} of {count} gave no answer", at + 1),
             Err(_) => log::warn!("dist {site}: {url} took longer than {} s, left for a later batch", PAGE_LIMIT.as_secs()),
         }
+        // hand the scheduler a slice so an incoming search is not queued behind this batch's next page
+        tokio::task::yield_now().await;
         if let Some(rest) = spacing.checked_sub(started.elapsed()) {
             tokio::time::sleep(rest).await;
         }

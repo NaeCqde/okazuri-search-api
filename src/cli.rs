@@ -738,33 +738,71 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
 
         tasks.push(tokio::spawn(sync_loop(d1, config.magazine.mirror_path.clone(), interval, wake.clone())));
     }
-    if let (Some(crawler), Some(engine)) = (crawler, engine.clone()) {
+    // how many of the background walks may run at once (`[background] max_concurrent`, 0 or unset: all of them).
+    // An incoming search never takes a permit, so it is answered while the walks wait their turn.
+    let bg_gate: Option<Arc<tokio::sync::Semaphore>> = match config.background.max_concurrent {
+        0 => None,
+        n => Some(Arc::new(tokio::sync::Semaphore::new(n))),
+    };
+    if let (Some(crawler_arc), Some(engine_arc)) = (crawler.clone(), engine.clone()) {
         if config.distribute.role == "worker" {
             // the pages are read for the host: no walk of its own, no verification
             let verified = verifier.as_ref().map(|verifier| verifier.site_names()).unwrap_or_default();
-            tasks.push(tokio::spawn(crate::dist::work(engine, crawler, config.distribute.clone(), verified)));
+            let gate = bg_gate.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Some(gate) = gate { let _p = gate.acquire().await.ok(); }
+                crate::dist::work(engine_arc.clone(), crawler_arc.clone(), config.distribute.clone(), verified).await;
+            }));
         } else {
             // the host reads pages too (as one of the workers)
-            if let Some(hub) = &hub {
+            if let Some(hub_arc) = hub.clone() {
                 let verified = verifier.as_ref().map(|verifier| verifier.site_names()).unwrap_or_default();
-                tasks.push(tokio::spawn(crate::dist::work_local(hub.clone(), engine, crawler.clone(), verified)));
+                let gate = bg_gate.clone();
+                let eng_l = engine_arc.clone(); let craw_l = crawler_arc.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Some(gate) = gate { let _p = gate.acquire().await.ok(); }
+                    crate::dist::work_local(hub_arc, eng_l, craw_l, verified).await;
+                }));
             }
-            tasks.push(tokio::spawn(crawler.run()));
+            {
+                let gate = bg_gate.clone();
+                let crawler_run = crawler_arc.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Some(gate) = gate { let _p = gate.acquire().await.ok(); }
+                    crawler_run.run().await;
+                }));
+            }
             if let Some(verifier) = verifier {
-                tasks.push(tokio::spawn(Arc::new(verifier).run()));
+                let gate = bg_gate.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Some(gate) = gate { let _p = gate.acquire().await.ok(); }
+                    Arc::new(verifier).run().await;
+                }));
             }
         }
     } else if let Some(verifier) = verifier {
-        tasks.push(tokio::spawn(Arc::new(verifier).run()));
+        let gate = bg_gate.clone();
+        tasks.push(tokio::spawn(async move {
+            if let Some(gate) = gate { let _p = gate.acquire().await.ok(); }
+            Arc::new(verifier).run().await;
+        }));
     }
     if let (true, Some(engine)) = (background.fill, engine.clone()) {
-        tasks.push(tokio::spawn(Arc::new(TitleTranslator::new(engine, config.translation.fill.clone())).run()));
+        let gate = bg_gate.clone();
+        tasks.push(tokio::spawn(async move {
+            if let Some(gate) = gate { let _p = gate.acquire().await.ok(); }
+            Arc::new(TitleTranslator::new(engine, config.translation.fill.clone())).run().await;
+        }));
     }
     if let (true, Some(engine)) = (background.prefetch, engine) {
         let prefetcher =
             Arc::new(Prefetcher::new(engine, config.magazine.mirror_path.clone(), config.magazine.prefetch.clone()).with_crawl(config.crawl.enabled));
 
-        tasks.push(tokio::spawn(prefetcher.run(wake)));
+        let gate = bg_gate.clone();
+        tasks.push(tokio::spawn(async move {
+            if let Some(gate) = gate { let _p = gate.acquire().await.ok(); }
+            prefetcher.run(wake).await;
+        }));
     }
 
     axum::serve(listener, api::router(state))
