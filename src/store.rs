@@ -578,10 +578,24 @@ impl SearchStore {
         };
 
         if !known {
-            // the first search reads the table itself: there is nothing to go on with
+            // a cold start has nothing to go on with yet: read the table here once so the very first
+            // searches are boosted too. With the stale path below kept off the request, this is the only
+            // blocking load left, and it happens at startup.
             Self::read_tag_keys(self.reader.clone(), self.tag_keys.clone(), TagRead::Whole).await?;
         } else if stale {
-            self.read_tags_again();
+            // an old map stays in use while a fresh one is built in the background; the swap-guard keeps
+            // one load at a time and `read_tag_keys` replaces atomically on success, so no value is lost.
+            if !self.tag_keys_reading.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let reader = self.reader.clone();
+                let tag_keys = self.tag_keys.clone();
+                let reading = self.tag_keys_reading.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = Self::read_tag_keys(reader, tag_keys, TagRead::Needed).await {
+                        log::warn!("the tags are not read again: {e}");
+                    }
+                    reading.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
         }
 
         let kind_boost = *self.kind_boost.lock().map_err(|_| "the boosts are poisoned")?;
