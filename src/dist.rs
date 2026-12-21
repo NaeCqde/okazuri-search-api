@@ -375,7 +375,7 @@ pub async fn alive(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
 }
 
 /// The worker: one task for each site and kind of job. Never returns.
-pub async fn work(engine: Arc<Engine>, crawler: Arc<Crawler>, config: DistributeConfig, verified: Vec<&'static str>) {
+pub async fn work(engine: Arc<Engine>, crawler: Arc<Crawler>, config: DistributeConfig, verified: Vec<&'static str>, db_gate: Option<Arc<tokio::sync::Semaphore>>) {
     let client = match reqwest::Client::builder().timeout(Duration::from_secs(60)).build() {
         Ok(client) => client,
         Err(e) => {
@@ -488,7 +488,7 @@ async fn run(engine: &Arc<Engine>, crawler: &Arc<Crawler>, site: &str, job: Job)
 }
 
 /// The host reads pages itself too: one task for each site and kind of job, taking the jobs of its own list as a worker does.
-pub async fn work_local(hub: Arc<Hub>, engine: Arc<Engine>, crawler: Arc<Crawler>, verified: Vec<&'static str>) {
+pub async fn work_local(hub: Arc<Hub>, engine: Arc<Engine>, crawler: Arc<Crawler>, verified: Vec<&'static str>, db_gate: Option<Arc<tokio::sync::Semaphore>>) {
     let mut tasks = tokio::task::JoinSet::new();
     let crawled = crawler.site_names();
     log::info!("dist: the host reads too, {} sites crawled, {} verified", crawled.len(), verified.len());
@@ -496,10 +496,12 @@ pub async fn work_local(hub: Arc<Hub>, engine: Arc<Engine>, crawler: Arc<Crawler
     let sites = crawled.into_iter().map(|name| (name, "step")).chain(verified.into_iter().map(|name| (name, "probe")));
     for (site, kind) in sites {
         let (hub, engine, crawler) = (hub.clone(), engine.clone(), crawler.clone());
+        let dg = db_gate.clone();
         tasks.spawn(async move {
             loop {
                 match hub.take(site, kind, HOST) {
                     Some((id, job)) => {
+                        if let Some(gate) = &dg { let _p = gate.acquire().await.ok(); }
                         let done = run(&engine, &crawler, site, job).await;
                         hub.report(id, done);
                     }

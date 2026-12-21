@@ -748,21 +748,12 @@ async fn serve(config: Option<PathBuf>, host: Option<String>, port: Option<u16>)
         if config.distribute.role == "worker" {
             // the pages are read for the host: no walk of its own, no verification
             let verified = verifier.as_ref().map(|verifier| verifier.site_names()).unwrap_or_default();
-            let gate = bg_gate.clone();
-            tasks.push(tokio::spawn(async move {
-                if let Some(gate) = gate { let _p = gate.acquire().await.ok(); }
-                crate::dist::work(engine_arc.clone(), crawler_arc.clone(), config.distribute.clone(), verified).await;
-            }));
+            tasks.push(tokio::spawn(crate::dist::work(engine_arc, crawler_arc, config.distribute.clone(), verified, bg_gate.clone())));
         } else {
             // the host reads pages too (as one of the workers)
             if let Some(hub_arc) = hub.clone() {
                 let verified = verifier.as_ref().map(|verifier| verifier.site_names()).unwrap_or_default();
-                let gate = bg_gate.clone();
-                let eng_l = engine_arc.clone(); let craw_l = crawler_arc.clone();
-                tasks.push(tokio::spawn(async move {
-                    if let Some(gate) = gate { let _p = gate.acquire().await.ok(); }
-                    crate::dist::work_local(hub_arc, eng_l, craw_l, verified).await;
-                }));
+                tasks.push(tokio::spawn(crate::dist::work_local(hub_arc, engine_arc.clone(), crawler_arc.clone(), verified, bg_gate.clone())));
             }
             {
                 let gate = bg_gate.clone();
