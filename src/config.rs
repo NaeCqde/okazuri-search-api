@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default)]
+    /// how many of the background walks may run at once; 0 or unset lets all of them
+    pub background: BackgroundCfg,
     pub server: ServerConfig,
     pub romaji: RomajiConfig,
     pub search: SearchConfig,
@@ -89,6 +92,13 @@ impl Default for RomajiConfig {
 }
 
 /// The search engine (`engine.rs`): `GET /okazuri/search`. Off unless `enabled` is true.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BackgroundCfg {
+    /// how many of the background walks may run at once; 0 or unset lets all of them
+    #[serde(default)]
+    pub max_concurrent: usize,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SearchConfig {

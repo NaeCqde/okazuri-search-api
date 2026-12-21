@@ -544,8 +544,9 @@ impl Crawler {
         }
         let first = !state.as_ref().is_some_and(|row| row.done);
 
-        // the host of workers reads the first walk of a numbered list in jobs of pages that any worker takes
-        if first && self.hub.is_some() && lane.key == name && numbered(source) {
+        // the host of workers reads the first walk of a numbered list in jobs of pages that any worker takes; a reversed site is not one of them,
+        // since its walk goes down from the last page while the ranges of the jobs go up from the first
+        if first && self.hub.is_some() && lane.key == name && numbered(source) && !crawls_reverse(name) {
             return self.walk_ranges(index, source, lane).await;
         }
         let cursor = if first { state.map(|row| row.cursor).unwrap_or_default() } else { String::new() };
@@ -851,7 +852,10 @@ impl Crawler {
                 Ok(Step { links, next, at: Vec::new() })
             }
             Source::Pages(template) => {
-                let number = page_number(cursor, shard);
+                // a reversed site carries no sort parameter of its own (?order=asc, ?sort=id_asc, ?orderby=id&order=asc and ?dir=asc are all ignored by it), so it is walked down from the last page instead (`crawls_reverse`): the first step reads page one only to learn how many pages there are, and every step after that goes down from there. The newest works land on page one, which the walk reads last, so the pages already read stay put while it runs.
+                let reverse = crawls_reverse(site.def.name);
+                let discovering = reverse && cursor.is_empty();
+                let number = if discovering { 1 } else { page_number(cursor, shard) };
                 // a page beyond the last one is a 404 (DLsite)
                 let template = if oldest { oldest_first(template) } else { template.clone() };
                 let (page_url, body) = match self.engine.get_page(index, &template.replace("{n}", &number.to_string())).await {
@@ -863,7 +867,19 @@ impl Crawler {
                 if matches!(site.def.name, "AsmHentai" | "HentaiEra") {
                     self.name_cards(index, &body, &mut links).await;
                 }
-                let next = (!links.is_empty()).then(|| (number + shard.1).to_string());
+                if discovering {
+                    // the descent starts at the far end of the list, one machine's offset in from it so the shards still spread out; a list too short to paginate holds only the page just read
+                    let total = last_page(&template, site.origin(), &body).unwrap_or(1);
+                    let start = total.saturating_sub(shard.0).max(1);
+
+                    return Ok(Step { links, next: (total > 1).then(|| start.to_string()), at: Vec::new() });
+                }
+                let next = if reverse {
+                    // down one stride each step until page one itself has been read; that is where the newest works are, so once it has been read the walk is done with the list
+                    (number > 1).then(|| number.saturating_sub(shard.1).max(1).to_string())
+                } else {
+                    (!links.is_empty()).then(|| (number + shard.1).to_string())
+                };
 
                 Ok(Step { links, next, at: Vec::new() })
             }
@@ -950,24 +966,43 @@ impl Crawler {
 }
 
 impl Crawler {
-    /// One page of `Source::Lists`. The cursor is `list:page`.
+    /// One page of `Source::Lists`. The cursor is `list:page`; a reversed site spends its first visit of a list on the page zero that stands for "the first page is not read yet" (`crawls_reverse`).
     async fn lists_step(&self, index: usize, templates: &[String], cursor: &str, shard: (u64, u64)) -> std::result::Result<Step, String> {
         let site = self.engine.site(index);
+        let reverse = crawls_reverse(site.def.name);
         let (list, number) = cursor
             .split_once(':')
             .and_then(|(list, number)| Some((list.parse::<usize>().ok()?, number.parse::<u64>().ok()?)))
-            .unwrap_or((0, shard.0 + 1));
+            .unwrap_or((0, if reverse { 0 } else { shard.0 + 1 }));
         let Some(template) = templates.get(list) else { return Ok(Step { links: Vec::new(), next: None, at: Vec::new() }) };
-        let address = if number == 1 { template.replace("&page={n}", "") } else { template.clone() }.replace("{n}", &number.to_string());
-        let after_list = || (list + 1 < templates.len()).then(|| format!("{}:{}", list + 1, shard.0 + 1));
+        // the first visit of a list of a reversed site reads page one to learn how many pages the list has, then goes down from there
+        let discovering = reverse && number == 0;
+        let page = if discovering { 1 } else { number };
+        let address = if page == 1 { template.replace("&page={n}", "") } else { template.clone() }.replace("{n}", &page.to_string());
+        let after_list = || (list + 1 < templates.len()).then(|| format!("{}:{}", list + 1, if reverse { 0 } else { shard.0 + 1 }));
 
         let (page_url, body) = match self.engine.get_page(index, &address).await {
             Ok(page) => page,
-            Err(e) if number > 1 && matches!(e.as_str(), "HTTP 403" | "HTTP 404" | "HTTP 302") => return Ok(Step { links: Vec::new(), next: after_list(), at: Vec::new() }),
+            Err(e) if page > 1 && matches!(e.as_str(), "HTTP 403" | "HTTP 404" | "HTTP 302") => return Ok(Step { links: Vec::new(), next: after_list(), at: Vec::new() }),
             Err(e) => return Err(e),
         };
         let links = site.read(&page_url, &body, MOST_LINKS)?;
         let last = last_page(template, site.origin(), &body);
+
+        if discovering {
+            // the descent starts at the far end of the category, one machine's offset in from it so the shards still spread out; a category too short to paginate holds only the page just read
+            let total = last.unwrap_or(1);
+            let start = total.saturating_sub(shard.0).max(1);
+
+            return Ok(Step { links, next: if total > 1 { Some(format!("{list}:{start}")) } else { after_list() }, at: Vec::new() });
+        }
+        if reverse {
+            // down one stride each step until page one itself has been read - that is where the newest works of the category are - and then on to the next category
+            let next = if number > 1 { Some(format!("{list}:{}", number.saturating_sub(shard.1).max(1))) } else { after_list() };
+
+            return Ok(Step { links, next, at: Vec::new() });
+        }
+
         let ended = links.is_empty() || last.is_some_and(|last| number + shard.1 > last);
         let next = if ended { after_list() } else { Some(format!("{list}:{}", number + shard.1)) };
 
@@ -1165,6 +1200,14 @@ fn can_oldest(source: &Source) -> bool {
         Source::Pages(template) => template.contains("order/release_d/"),
         _ => false,
     }
+}
+
+/// Whether the site is walked down from its last page instead of up from its first. Both carry no sort parameter of their own (?order=asc, ?sort=id_asc,
+/// ?orderby=id&order=asc and ?dir=asc were all tried live through the solver and ignored), so old-id order cannot be asked for and has to be walked:
+/// the walk discovers the number of pages from the pagination links of page one and then goes T, T-1, ... down to 1. New works land on page one, which a
+/// descending walk reads last, so every page already read stays put while it runs - the same guarantee the oldest-first ordering gives the WordPress lists.
+fn crawls_reverse(name: &str) -> bool {
+    matches!(name, "IMHentai" | "NukiBooks")
 }
 
 /// The pages of a list that are read, as ranges (`lo..=hi`, joined when they touch).
@@ -1610,6 +1653,118 @@ mod tests {
         let query = r#"<a href="https://b.example/list/?sort=date&amp;page=417">last</a><a href="?sort=date&amp;page=3">3</a>"#;
         assert_eq!(last_page("https://b.example/list/?sort=date&price_min=1&page={n}", "https://b.example", query), Some(417));
         assert_eq!(last_page("https://b.example/list/?page={n}", "https://b.example", "no pager"), None);
+    }
+
+    #[test]
+    fn the_reversed_sites_are_the_two_that_carry_no_sort_parameter() {
+        assert!(crawls_reverse("IMHentai"));
+        assert!(crawls_reverse("NukiBooks"));
+        assert!(!crawls_reverse("HentaiOMG"));
+        assert!(!crawls_reverse("HentaiCore"));
+        assert!(!crawls_reverse("DLsite"));
+        assert!(!crawls_reverse("Listed"));
+        assert!(!crawls_reverse(""));
+    }
+
+    #[test]
+    fn the_last_page_is_read_from_the_pagination_links_of_the_reversed_sites() {
+        // IMHentai: absolute protocol-relative links to its own pages
+        let imhentai = r#"<a href="//imhentai.xxx/?page=1">1</a><a href="//imhentai.xxx/?page=68225">prev</a><a href="//imhentai.xxx/?page=68226">last</a>"#;
+        assert_eq!(last_page("https://imhentai.xxx/?page={n}", "https://imhentai.xxx", imhentai), Some(68_226));
+        // NukiBooks: relative links of each category page
+        let nukibooks = r#"<a href="/categories/1?page=7400">prev</a><a href="/categories/1?page=7401">last</a>"#;
+        assert_eq!(last_page("https://nukibooks.com/categories/1?page={n}", "https://nukibooks.com", nukibooks), Some(7_401));
+    }
+
+    /// A reversed Pages site: every page answers with the pagination link of its last page in the format IMHentai uses.
+    async fn reverse_pages_server(pages: usize) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = Router::new().route("/", get(move || async move {
+            format!(r#"<html><body><a href="//imhentai.xxx/?page={pages}">{pages}</a></body></html>"#)
+        }));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        port
+    }
+
+    /// The cursor values a reversed walk emits for one shard, from the empty first cursor until the walk ends.
+    async fn descending_cursors(crawler: &Crawler, index: usize, source: &Source, shard: (u64, u64)) -> Vec<String> {
+        let mut cursors = Vec::new();
+        let mut cursor = String::new();
+
+        for _ in 0..200 {
+            let step = crawler.step(index, source, &cursor, shard, (None, None)).await.unwrap();
+            match step.next {
+                Some(next) => { cursors.push(next.clone()); cursor = next; }
+                None => return cursors,
+            }
+        }
+
+        panic!("the reversed walk did not end within 200 steps");
+    }
+
+    #[tokio::test]
+    async fn the_reversed_pages_walk_goes_down_from_the_last_page_in_every_shard() {
+        let port = reverse_pages_server(50).await;
+        let store = Arc::new(SearchStore::in_memory().await.unwrap());
+        let search = SearchConfig { min_delay_ms: 0, ..SearchConfig::default() };
+        let engine = Engine::with_sites(vec![Site::new(def("IMHentai", port))], &search, store.clone(), crate::testing::romanizer_arc());
+        let source = Source::Pages(format!("http://127.0.0.1:{port}/?page={{n}}"));
+        let crawler = Crawler::with_sources(engine, CrawlConfig::default(), vec![("IMHentai".to_string(), source.clone())]).unwrap();
+        let (index, _) = crawler.sources[0].clone();
+
+        // machine 1 of stride 3 starts one page in from the far end and goes down by three until it clamps at page one
+        let mut expected = Vec::new();
+        let mut n: i64 = 49;
+        loop { expected.push(n.to_string()); if n == 1 { break } n = n.saturating_sub(3).max(1); }
+        assert_eq!(descending_cursors(&crawler, index, &source, (1, 3)).await, expected);
+
+        // machine 0 of stride 1 walks every page down to page one, which is read last
+        let whole = descending_cursors(&crawler, index, &source, (0, 1)).await;
+        assert_eq!(whole.len(), 50);
+        assert_eq!(whole.first().unwrap(), "50");
+        assert_eq!(whole.last().unwrap(), "1");
+
+        // the three shards of stride 3 together reach every page of the list
+        let mut covered = std::collections::BTreeSet::new();
+        covered.insert(1u64); // the discovery step of every walk reads page one
+        for shard in [(0, 3), (1, 3), (2, 3)] {
+            covered.extend(descending_cursors(&crawler, index, &source, shard).await.iter().filter_map(|c| c.parse::<u64>().ok()));
+        }
+        assert_eq!(covered.into_iter().collect::<Vec<_>>(), (1..=50).collect::<Vec<_>>());
+    }
+
+    /// A reversed Lists site: every category answers with its own pagination links in the format NukiBooks uses (relative to the origin).
+    async fn reverse_lists_server(totals: Vec<usize>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let totals = Arc::new(totals);
+        let router = Router::new().route("/categories/{c}", get(move |UrlPath(c): UrlPath<usize>| {
+            let totals = totals.clone();
+            async move {
+                let total = c.checked_sub(1).and_then(|i| totals.get(i)).copied().unwrap_or(1);
+                format!(r#"<html><body><a href="/categories/{c}?page={total}">{total}</a></body></html>"#)
+            }
+        }));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        port
+    }
+
+    #[tokio::test]
+    async fn the_reversed_lists_walk_descends_each_category_before_the_next_one() {
+        let port = reverse_lists_server(vec![7, 4]).await;
+        let store = Arc::new(SearchStore::in_memory().await.unwrap());
+        let search = SearchConfig { min_delay_ms: 0, ..SearchConfig::default() };
+        let engine = Engine::with_sites(vec![Site::new(def("NukiBooks", port))], &search, store.clone(), crate::testing::romanizer_arc());
+        let source = Source::Lists(vec![format!("http://127.0.0.1:{port}/categories/1?page={{n}}"), format!("http://127.0.0.1:{port}/categories/2?page={{n}}")]);
+        let crawler = Crawler::with_sources(engine, CrawlConfig::default(), vec![("NukiBooks".to_string(), source.clone())]).unwrap();
+        let (index, _) = crawler.sources[0].clone();
+
+        // category 1 is discovered at its seven pages and descended by two to page one; only then does the sentinel "1:0" open category 2,
+        // which discovers its own four pages and descends them the same way before the walk ends
+        assert_eq!(descending_cursors(&crawler, index, &source, (0, 2)).await, ["0:7", "0:5", "0:3", "0:1", "1:0", "1:4", "1:2", "1:1"]);
     }
 
     #[tokio::test]
