@@ -20,6 +20,7 @@ mod d1;
 mod dataset;
 mod engine;
 mod fill;
+mod gate;
 mod hitomi;
 mod language;
 mod entity;

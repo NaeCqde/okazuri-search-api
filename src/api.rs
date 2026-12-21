@@ -143,6 +143,7 @@ struct SearchQuery {
 }
 
 async fn search(State(state): State<Arc<AppState>>, Query(params): Query<SearchQuery>) -> Response {
+    let _guard = crate::gate::SearchGuard::new();
     let Some(engine) = &state.search else { return StatusCode::NOT_FOUND.into_response() };
     let names: Vec<String> = params.exclude.as_deref().unwrap_or("").split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_string).collect();
     let exclude = match engine.site_indexes(&names) {
