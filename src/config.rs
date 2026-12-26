@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct Config {
     #[serde(default)]
+    /// database pool sizing
+    pub db: DbCfg,
+    #[serde(default)]
     /// how many of the background walks may run at once; 0 or unset lets all of them
     pub background: BackgroundCfg,
     pub server: ServerConfig,
@@ -92,6 +95,23 @@ impl Default for RomajiConfig {
 }
 
 /// The search engine (`engine.rs`): `GET /okazuri/search`. Off unless `enabled` is true.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DbCfg {
+    /// how many connections may read at once (the old fixed value was 8)
+    #[serde(default = "default_max_readers")]
+    pub max_readers: u32,
+}
+
+fn default_max_readers() -> u32 {
+    8
+}
+
+impl Default for DbCfg {
+    fn default() -> Self {
+        DbCfg { max_readers: 8 }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BackgroundCfg {
     /// how many of the background walks may run at once; 0 or unset lets all of them
@@ -487,6 +507,7 @@ pub async fn load(path: &Path) -> Result<Config> {
     };
 
     let config: Config = toml::from_str(&text).map_err(|e| format!("{}: {}", path.display(), e))?;
+    crate::store::set_max_readers(config.db.max_readers);
     crate::utils::set_log_queries(config.log.queries);
 
     Ok(config)
