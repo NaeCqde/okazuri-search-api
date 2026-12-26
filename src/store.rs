@@ -95,7 +95,18 @@ pub struct Sample {
 const MAX_CANDIDATES: u64 = 50_000;
 
 /// How many connections read the database for the searches. Eight: with four, every site's counting at once filled the pool and a search waited for a connection (`sqlx::pool::acquire ... acquired_after_secs=9.7`). The readers are read-only over one WAL file, so eight cost memory only.
-const READERS: u32 = 8;
+const DEFAULT_READERS: u32 = 8;
+
+/// How many connections may read at once; set once from `[db] max_readers` before the first open.
+static READERS_N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+pub fn set_max_readers(n: u32) {
+    let _ = READERS_N.set(n);
+}
+
+fn readers() -> u32 {
+    *READERS_N.get_or_init(|| DEFAULT_READERS)
+}
 
 /// How many connections answer the saved-translation lookups of their own. A lookup that finds nothing reads the whole translations table (a `LIKE '%...%'`), which takes seconds; on its own two connections it never makes a search wait for one of them.
 const LOOKUPS: u32 = 2;
@@ -291,7 +302,7 @@ impl SearchStore {
             .busy_timeout(Duration::from_secs(10));
 
         let readers = SqlitePoolOptions::new()
-            .max_connections(READERS)
+            .max_connections(readers())
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_lazy_with(options.clone().create_if_missing(false).read_only(true));
